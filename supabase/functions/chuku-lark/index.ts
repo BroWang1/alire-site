@@ -3,7 +3,10 @@
 // Body: { action: "probe" }                    is the hookup alive, and which files can the app see
 //       { action: "tables", base: "<Base link or app token>" }   tables, fields and row counts of one Base
 //       { action: "rows", base, table: "tbl...", fields?: [names], find?: [texts], limit?: n }   rows of one table as plain text
+//       { action: "locations", skus: ["TOY-DL-0048", ...] }   shelf locations of those SKUs, from the SKU table
 // Called with x-sync-key (value in chuku_settings) or by a signed-in allowed user.
+// "locations" alone needs no sign-in: the public label sorter prints shelves on its count page. It answers only
+// for the SKU codes it is given, and only with shelf codes (no names, stock or costs).
 import { createClient } from "npm:@supabase/supabase-js@2";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
@@ -89,10 +92,43 @@ function flat(v: any): string {
   return String(v);
 }
 
+// ---- shelf locations by SKU (the one action open without sign-in) ----
+const SKU_BASE = "S7m7bso5DaFEyDsX4lZlPuwugpd", SKU_TABLE = "tblsi49Ofp4iR1Ra";
+const F_SKU = "SKU编码 SKU Code", F_LOC = "库位 Locations";
+const skuKey = (v: unknown) => String(v ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");   // TOY-BK0141-A = TOY-BK-0141-A
+let shelfCache: { map: Map<string, string[]>; until: number } | null = null;
+async function shelfMap(): Promise<Map<string, string[]>> {
+  if (shelfCache && Date.now() < shelfCache.until) return shelfCache.map;
+  const map = new Map<string, string[]>(); let pt = "";
+  for (let i = 0; i < 20; i++) {
+    const res = await lark(`/open-apis/bitable/v1/apps/${SKU_BASE}/tables/${SKU_TABLE}/records?page_size=500${pt ? "&page_token=" + encodeURIComponent(pt) : ""}`);
+    if (res.code !== 0) throw new Error(`Lark did not return the SKU table (${res.code ?? res.http}: ${res.msg ?? ""})`);
+    for (const r of res.data?.items ?? []) {
+      const k = skuKey(flat(r.fields?.[F_SKU])); if (!k) continue;
+      const list = flat(r.fields?.[F_LOC]).split(/[,，;、\s]+/).map((x) => x.trim()).filter(Boolean);
+      map.set(k, [...new Set([...(map.get(k) ?? []), ...list])]);
+    }
+    if (!res.data?.has_more) break; pt = res.data.page_token ?? ""; if (!pt) break;
+  }
+  shelfCache = { map, until: Date.now() + 5 * 60 * 1000 };   // Lark is asked at most once every 5 minutes
+  return map;
+}
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
   if (req.method !== "POST") return json(405, { error: "POST only" });
   let body: any = {}; try { body = await req.json(); } catch { body = {}; }
+  if (body?.action === "locations") {
+    try {
+      const asked: string[] = (Array.isArray(body.skus) ? body.skus : []).map((x: unknown) => String(x).slice(0, 60)).filter(Boolean).slice(0, 500);
+      const map = await shelfMap();
+      const locations: Record<string, string[]> = {}; const known: string[] = [];
+      for (const sku of asked) { const hit = map.get(skuKey(sku)); if (hit) { known.push(sku); if (hit.length) locations[sku] = hit; } }
+      return json(200, { ok: true, asked: asked.length, known, locations });
+    } catch (err) {
+      return json(200, { ok: false, error: String((err as any)?.message ?? err) });
+    }
+  }
   const admin = createClient(SUPABASE_URL, SERVICE_KEY);
   const syncKey = req.headers.get("x-sync-key") ?? "";
   const { data: sk } = await admin.from("chuku_settings").select("value").eq("key", "sync_key").maybeSingle();
