@@ -127,6 +127,7 @@ td.user{font-family:var(--mono);font-size:13px}
     </div>
     <p class="status" id="status"></p>
     <p class="status" id="stored"></p>
+    <p class="status" id="locNote"></p>
     <p class="status" id="disclosure" hidden>Slip data from each PDF you drop (shop, buyer usernames, products, prices, tracking numbers; no addresses) is stored by the operator of this tool.</p>
   </section>
 
@@ -141,7 +142,7 @@ td.user{font-family:var(--mono);font-size:13px}
     <div id="notes" class="stack" style="gap:8px"></div>
     <details id="countBox" open>
       <summary style="cursor:pointer;font-weight:600">Product count (units to pull)</summary>
-      <div class="tablewrap" style="margin-top:8px"><table id="countTable"><thead><tr><th class="num">Units</th><th>Product</th><th class="num">Boxes</th></tr></thead><tbody></tbody></table></div>
+      <div class="tablewrap" style="margin-top:8px"><table id="countTable"><thead><tr><th class="num">Units</th><th>Product</th><th class="num" id="countCol3">Boxes</th></tr></thead><tbody></tbody></table></div>
     </details>
     <div class="tablewrap"><table id="table"><thead><tr>
       <th class="num">#</th><th>Preview</th><th>Customer</th><th>Products in box</th><th class="num">Items</th><th class="num">Was pages</th><th class="num">Now pages</th>
@@ -155,6 +156,7 @@ td.user{font-family:var(--mono);font-size:13px}
     <p><b>The products</b> are read from the slip rows, with the lot number such as “#12” removed. A box with two of the same product counts as one SKU.</p>
     <p><b>The order</b> is 1-SKU boxes, then 2-SKU, and so on. Inside each, boxes with the same contents sit together, biggest pile first (or A to Z). Within a pile, customers A to Z.</p>
     <p><b>Local pickup</b> slips, marked LOCAL PICKUP in their header, have no label. When included they sit together at the end and count in the product count; untick the option to leave them out of the PDF, the count and the index.</p>
+    <p><b>Shelf locations.</b> When a slip row prints a SKU under its order number and you are signed in to Chuku on this computer, the product count shows the shelf for that SKU, read from the Lark SKU table. A dash means the slip had no SKU or Lark has no shelf for it. Otherwise the count shows how many boxes hold the product.</p>
     <p>Every slip’s own item total is compared with the rows read from it. A box where they differ is flagged, never dropped.</p>
   </section>
 </div>
@@ -261,9 +263,12 @@ td.user{font-family:var(--mono);font-size:13px}
       const m = t.match(RE_ROW);
       if (m) { cur = { qty: parseInt(m[1], 10), name: m[2].trim(), order: m[3], priceCents: cents(t.slice(m[0].length)) }; items.push(cur); continue; }
       if (cur && t.trim()) {
-        const seg = t.trim().split(/\s{3,}/)[0];
+        const segs = t.trim().split(/\s{3,}/);
+        const skuSeg = segs.find(x => /^SKU\s+\S/.test(x));   // "SKU TOY-DL-0032", printed under the order number
+        if (skuSeg && !cur.sku) cur.sku = skuSeg.replace(/^SKU\s+/, '').trim();
+        const seg = segs[0];
         if (cur.priceCents === null && cents(t) !== null && /\$/.test(t.trim().split(/\s{3,}/).pop())) cur.priceCents = cents(t.trim().split(/\s{3,}/).pop());
-        if (!/^\$?\d/.test(seg)) cur.name += ' ' + seg;
+        if (!/^\$?\d/.test(seg) && seg !== skuSeg) cur.name += ' ' + seg;
       }
     }
     for (const it of items) { it.product = productOf(it.name); const lm = it.name.match(/#\s*(\d+)\b/); it.lot = lm ? parseInt(lm[1], 10) : null; }
@@ -404,8 +409,11 @@ td.user{font-family:var(--mono);font-size:13px}
     // product count
     const counts = productCounts(sorted);
     const ctb = $('countTable').querySelector('tbody'); ctb.innerHTML = '';
-    for (const c of counts) { const tr = document.createElement('tr'); tr.innerHTML = `<td class="num">${c.units}</td><td>${esc(c.product)}</td><td class="num">${c.boxes}</td>`; ctb.appendChild(tr); }
-    const tot = document.createElement('tr'); tot.innerHTML = `<td class="num"><b>${counts.reduce((a, c) => a + c.units, 0)}</b></td><td><b>Total units, ${counts.length} products</b></td><td class="num"><b>${sorted.length}</b></td>`; ctb.appendChild(tot);
+    const showLoc = loc.status === 'ok';
+    $('countCol3').textContent = showLoc ? 'Location' : 'Boxes';
+    for (const c of counts) { const tr = document.createElement('tr'); tr.innerHTML = `<td class="num">${c.units}</td><td>${esc(c.product)}</td><td class="num">${showLoc ? (esc(locOf(c).join(', ')) || '–') : c.boxes}</td>`; ctb.appendChild(tr); }
+    const tot = document.createElement('tr'); tot.innerHTML = `<td class="num"><b>${counts.reduce((a, c) => a + c.units, 0)}</b></td><td><b>Total units, ${counts.length} products</b></td><td class="num"><b>${sorted.length}${showLoc ? ' boxes' : ''}</b></td>`; ctb.appendChild(tot);
+    showLocNote();
 
     results.hidden = false;
     status.textContent = `${state.name}: ${sorted.length} shipments found.`;
@@ -416,13 +424,78 @@ td.user{font-family:var(--mono);font-size:13px}
     for (const s of shipments) {
       const seen = new Set();
       for (const it of s.items) {
-        const c = m.get(it.product) || { product: it.product, units: 0, boxes: 0 };
+        const c = m.get(it.product) || { product: it.product, units: 0, boxes: 0, skus: [] };
         c.units += it.qty; if (!seen.has(it.product)) { c.boxes++; seen.add(it.product); }
+        if (it.sku && !c.skus.includes(it.sku)) c.skus.push(it.sku);
         m.set(it.product, c);
       }
     }
     return [...m.values()].sort((a, b) => b.units - a.units || a.product.localeCompare(b.product));
   }
+
+  // ---------- shelf locations (Lark, read through Chuku) ----------
+  // Slips print "SKU TOY-XX-0000" under the order number. For someone signed in to Chuku on this computer,
+  // the count page shows the shelf of each SKU, read from the Lark SKU table. Read only: nothing is written to Lark.
+  // Without a sign-in, or if Lark cannot be read, the count page keeps its Boxes column.
+  const LARK_BASE = 'S7m7bso5DaFEyDsX4lZlPuwugpd', LARK_SKU_TABLE = 'tblsi49Ofp4iR1Ra';
+  const LARK_F_SKU = 'SKU编码 SKU Code', LARK_F_LOC = '库位 Locations';
+  const skuKey = v => String(v || '').toUpperCase().replace(/[^A-Z0-9]/g, '');   // TOY-BK0141-A and TOY-BK-0141-A are the same SKU
+  let loc = { status: 'off', map: new Map(), known: new Set(), note: '' };       // off | loading | ok | signedout | error
+  let locPromise = Promise.resolve();
+  function setLocations(rows) {
+    const map = new Map(), known = new Set();
+    for (const r of rows || []) {
+      const k = skuKey(r[LARK_F_SKU]); if (!k) continue;
+      known.add(k);
+      const list = String(r[LARK_F_LOC] || '').split(/[,，;\s]+/).map(x => x.trim()).filter(Boolean);
+      if (list.length) map.set(k, [...new Set([...(map.get(k) || []), ...list])]);
+    }
+    loc = { status: 'ok', map, known, note: '' };
+  }
+  const locOf = c => { const out = []; for (const k of c.skus || []) for (const l of (loc.map.get(skuKey(k)) || [])) if (!out.includes(l)) out.push(l); return out; };
+  const loadScript = src => new Promise((res, rej) => { const el = document.createElement('script'); el.src = src; el.onload = res; el.onerror = () => rej(new Error('could not load ' + src)); document.head.appendChild(el); });
+  async function chukuSession() {
+    let has = false; try { has = Object.keys(localStorage).some(k => /^sb-.*-auth-token$/.test(k)); } catch (e) {}
+    if (!has) return null;                      // never signed in to Chuku here: do not load anything extra
+    if (!window.supabase) await loadScript('https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.min.js');
+    const { data } = await window.supabase.createClient(CHUKU_URL, CHUKU_KEY).auth.getSession();
+    return (data && data.session) || null;
+  }
+  async function loadLocations() {
+    const forState = state;
+    const has = forState.shipments.some(s => s.items.some(it => it.sku));
+    if (!CHUKU_URL || !CHUKU_KEY || !has) { loc = { status: 'off', map: new Map(), known: new Set(), note: '' }; render(); return; }
+    loc = { status: 'loading', map: new Map(), known: new Set(), note: '' }; showLocNote();
+    try {
+      const session = await chukuSession();
+      if (!session) loc = { status: 'signedout', map: new Map(), known: new Set(), note: '' };
+      else {
+        const r = await fetch(CHUKU_URL.replace(/\/$/, '') + '/functions/v1/chuku-lark', {
+          method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + session.access_token, apikey: CHUKU_KEY },
+          body: JSON.stringify({ action: 'rows', base: LARK_BASE, table: LARK_SKU_TABLE, fields: [LARK_F_SKU, LARK_F_LOC] }),
+        });
+        const b = await r.json().catch(() => ({}));
+        if (!r.ok || !b.ok) throw new Error(b.error || (b.lark && b.lark.msg) || 'HTTP ' + r.status);
+        setLocations(b.rows);
+      }
+    } catch (e) { loc = { status: 'error', map: new Map(), known: new Set(), note: String((e && e.message) || e) }; }
+    if (state === forState) render();
+  }
+  function showLocNote() {
+    const el = $('locNote'); if (!el) return;
+    if (loc.status === 'loading') el.textContent = 'Reading shelf locations from Lark…';
+    else if (loc.status === 'signedout') el.innerHTML = 'Shelf locations are off on this computer, so the count page shows boxes. To turn them on, sign in at <a href="/tool/chuku/">Chuku</a>, then drop the PDF again.';
+    else if (loc.status === 'error') el.textContent = 'Could not read shelf locations (' + loc.note + '). The count page shows boxes instead.';
+    else if (loc.status === 'ok' && state) {
+      const skus = new Map(); for (const s of state.order || state.shipments) for (const it of s.items) if (it.sku) skus.set(skuKey(it.sku), it.sku);
+      const all = [...skus.keys()], found = all.filter(k => loc.map.has(k));
+      const noShelf = all.filter(k => loc.known.has(k) && !loc.map.has(k)).map(k => skus.get(k));
+      const unknown = all.filter(k => !loc.known.has(k)).map(k => skus.get(k));
+      el.textContent = `Shelf locations: ${found.length} of ${all.length} SKUs on these slips have a shelf in Lark.` +
+        (noShelf.length ? ` No shelf entered yet: ${noShelf.join(', ')}.` : '') + (unknown.length ? ` Not in Lark: ${unknown.join(', ')}.` : '');
+    } else el.textContent = '';
+  }
+  window.labelSorterSetLocations = rows => { setLocations(rows); if (state) render(); };   // for testing
 
   // ---------- page rendering (thumbnails + viewer) ----------
   const renderQueue = new Map();
@@ -536,7 +609,10 @@ td.user{font-family:var(--mono);font-size:13px}
     const { PDFDocument } = PDFLib;
     const src = await PDFDocument.load(state.bytes.slice(0));
     const out = await PDFDocument.create();
-    if ($('countPage').checked) await addCountPages(out);
+    if ($('countPage').checked) {
+      await Promise.race([locPromise, new Promise(r => setTimeout(r, 8000))]);   // give the shelf lookup a moment to finish
+      await addCountPages(out);
+    }
     const seq = [];
     for (const s of state.order) { for (const p of s.slipPages) seq.push(p - 1); if (s.labelPage) seq.push(s.labelPage - 1); }
     for (const p of state.loose) seq.push(p - 1);
@@ -560,23 +636,39 @@ td.user{font-family:var(--mono);font-size:13px}
       for (const w of words) { const t = cur ? cur + ' ' + w : w; if (font.widthOfTextAtSize(t, size) <= maxW) cur = t; else { if (cur) lines.push(cur); cur = w; } }
       if (cur) lines.push(cur); return lines;
     };
+    // Right column: the shelf of each product when locations were read from Lark, otherwise the box count.
+    const showLoc = loc.status === 'ok';
+    const packLoc = (list, maxW) => {            // "D-1-01, D-2-01," then the next line, as many per line as fit
+      if (!list.length) return ['-'];
+      const lines = []; let cur = '';
+      for (const l of list.map(safe)) { const t = cur ? cur + ', ' + l : l; if (!cur || bold.widthOfTextAtSize(t + ',', size) <= maxW) cur = t; else { lines.push(cur + ','); cur = l; } }
+      lines.push(cur); return lines;
+    };
+    let colW = 28;
+    if (showLoc) {
+      const widest = Math.max(0, ...counts.flatMap(c => packLoc(locOf(c), 66)).map(t => bold.widthOfTextAtSize(t, size)));
+      colW = Math.min(100, Math.max(38, Math.ceil(widest)));
+    }
+    const colX = W - M - colW, prodW = W - M * 2 - 40 - colW - 6;
     let page = null, y = 0, pageNo = 0;
     const newPage = () => {
       page = out.addPage([W, H]); pageNo++; y = H - M;
       page.drawText('Product count', { x: M, y: y - 12, size: 13, font: bold });
       page.drawText(`${safe(baseName())}  ·  ${state.order.length} boxes  ·  page ${pageNo}`, { x: M, y: y - 25, size: 7.5, font, color: rgb(.35, .35, .35) });
       y -= 40;
-      page.drawText('UNITS', { x: M, y, size: 7, font: bold }); page.drawText('PRODUCT', { x: M + 40, y, size: 7, font: bold }); page.drawText('BOXES', { x: W - M - 28, y, size: 7, font: bold });
+      page.drawText('UNITS', { x: M, y, size: 7, font: bold }); page.drawText('PRODUCT', { x: M + 40, y, size: 7, font: bold }); page.drawText(showLoc ? 'LOCATION' : 'BOXES', { x: colX, y, size: 7, font: bold });
       y -= 4; page.drawLine({ start: { x: M, y }, end: { x: W - M, y }, thickness: .6, color: rgb(.6, .6, .6) }); y -= lh;
     };
     newPage();
     for (const c of counts) {
-      const lines = wrap(safe(c.product), W - M * 2 - 40 - 34);
-      if (y - lines.length * lh < M + 14) newPage();
+      const lines = wrap(safe(c.product), prodW);
+      const right = showLoc ? packLoc(locOf(c), colW) : [String(c.boxes)];
+      const rowsN = Math.max(lines.length, right.length);
+      if (y - rowsN * lh < M + 14) newPage();
       page.drawText(String(c.units), { x: M + 2, y, size: 11, font: bold });
-      page.drawText(String(c.boxes), { x: W - M - 28, y, size, font });
-      for (const ln of lines) { page.drawText(ln, { x: M + 40, y, size, font }); y -= lh; }
-      y -= 3;
+      right.forEach((ln, i) => page.drawText(ln, { x: colX, y: y - i * lh, size, font: showLoc ? bold : font }));
+      lines.forEach((ln, i) => page.drawText(ln, { x: M + 40, y: y - i * lh, size, font }));
+      y -= rowsN * lh + 3;
     }
     if (y < M + 20) newPage();
     y -= 2; page.drawLine({ start: { x: M, y: y + 9 }, end: { x: W - M, y: y + 9 }, thickness: .6, color: rgb(.6, .6, .6) });
@@ -636,6 +728,7 @@ td.user{font-family:var(--mono);font-size:13px}
       state = await analyze(bytes, file.name);
       if (!state.shipments.length) { status.textContent = 'No Whatnot packing slips found in this PDF. It needs slip pages that start with “Whatnot Packing Slip”.'; return; }
       render();
+      locPromise = loadLocations();
       if (CHUKU_URL) {
         const pl = chukuPayload();
         chukuLog('sorter_drop', { file: state.name, pages: state.pageCount, shipments: state.shipments.length, items: pl.shipments.reduce((a, s) => a + s.items.length, 0), pickups: state.shipments.filter(x => x.pickup).length }, pl.shop);
