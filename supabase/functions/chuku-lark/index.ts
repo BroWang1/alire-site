@@ -2,6 +2,7 @@
 // Read only. Never returns the credentials or the Lark token.
 // Body: { action: "probe" }                    is the hookup alive, and which files can the app see
 //       { action: "tables", base: "<Base link or app token>" }   tables, fields and row counts of one Base
+//       { action: "rows", base, table: "tbl...", fields?: [names], find?: [texts], limit?: n }   rows of one table as plain text
 // Called with x-sync-key (value in chuku_settings) or by a signed-in allowed user.
 import { createClient } from "npm:@supabase/supabase-js@2";
 
@@ -62,6 +63,31 @@ function parseBase(input: string): { kind: "base" | "wiki"; token: string } | nu
   if (/^[A-Za-z0-9]{10,}$/.test(s)) return { kind: "base", token: s };
   return null;
 }
+// The app token of a Base, from a /base/ link, a bare token, or a /wiki/ page that holds a Base.
+async function baseToken(input: string): Promise<{ appToken?: string; via?: any; fail?: any }> {
+  const p = parseBase(input); if (!p) return { fail: { error: "give the Base link or its token as base" } };
+  if (p.kind === "base") return { appToken: p.token, via: null };
+  const node = await lark(`/open-apis/wiki/v2/spaces/get_node?token=${encodeURIComponent(p.token)}`);
+  if (node.code !== 0) return { fail: { ok: false, step: "wiki lookup", lark: { http: node.http, code: node.code, msg: node.msg } } };
+  const via = { wiki_title: node.data?.node?.title, obj_type: node.data?.node?.obj_type };
+  if (node.data?.node?.obj_type !== "bitable") return { fail: { ok: false, step: "wiki lookup", note: "that wiki page is not a Base", via } };
+  return { appToken: node.data.node.obj_token, via };
+}
+// One cell as plain text, whatever shape Lark gives it (text runs, people, links, lookups, numbers).
+function flat(v: any): string {
+  if (v === null || v === undefined) return "";
+  if (typeof v === "string") return v;
+  if (typeof v === "number" || typeof v === "boolean") return String(v);
+  if (Array.isArray(v)) return v.map(flat).filter(Boolean).join(v.every((x) => x && typeof x === "object" && "text" in x && !("record_ids" in x)) ? "" : ", ");
+  if (typeof v === "object") {
+    if ("value" in v && "type" in v) return flat(v.value);
+    for (const k of ["text", "name", "full_address", "link"]) if (typeof v[k] === "string" && v[k]) return v[k];
+    if (Array.isArray(v.text_arr)) return v.text_arr.join(", ");
+    if (Array.isArray(v.link_record_ids)) return v.link_record_ids.join(", ");
+    return JSON.stringify(v);
+  }
+  return String(v);
+}
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
@@ -88,15 +114,8 @@ Deno.serve(async (req) => {
       });
     }
     if (action === "tables") {
-      const p = parseBase(body.base); if (!p) return json(400, { error: "give the Base link or its token as base" });
-      let appToken = p.token; let via: any = null;
-      if (p.kind === "wiki") {
-        const node = await lark(`/open-apis/wiki/v2/spaces/get_node?token=${encodeURIComponent(p.token)}`);
-        if (node.code !== 0) return json(200, { ok: false, step: "wiki lookup", lark: { http: node.http, code: node.code, msg: node.msg } });
-        via = { wiki_title: node.data?.node?.title, obj_type: node.data?.node?.obj_type };
-        if (node.data?.node?.obj_type !== "bitable") return json(200, { ok: false, step: "wiki lookup", note: "that wiki page is not a Base", via });
-        appToken = node.data.node.obj_token;
-      }
+      const b = await baseToken(body.base); if (b.fail) return json(b.fail.error ? 400 : 200, b.fail);
+      const appToken = b.appToken!; const via = b.via;
       const meta = await lark(`/open-apis/bitable/v1/apps/${appToken}`);
       const tables = await pages(`/open-apis/bitable/v1/apps/${appToken}/tables`);
       if (tables.err) return json(200, { ok: false, step: "list tables", base_name: meta.data?.app?.name ?? null, lark: tables.err, meta: { code: meta.code, msg: meta.msg } });
@@ -108,6 +127,28 @@ Deno.serve(async (req) => {
           fields: fields.items.map((f: any) => ({ name: f.field_name, type: f.ui_type ?? f.type })), fields_error: fields.err });
       }
       return json(200, { ok: true, base_name: meta.data?.app?.name ?? null, via, tables: out });
+    }
+    if (action === "rows") {
+      const b = await baseToken(body.base); if (b.fail) return json(b.fail.error ? 400 : 200, b.fail);
+      const table = String(body.table ?? ""); if (!/^tbl[A-Za-z0-9]+$/.test(table)) return json(400, { error: "give the table id (tbl...) as table" });
+      const limit = Math.min(2000, Math.max(1, Number(body.limit) || 2000));
+      const want: string[] | null = Array.isArray(body.fields) && body.fields.length ? body.fields.map(String) : null;
+      const find: string[] = Array.isArray(body.find) ? body.find.map((x: any) => String(x).toLowerCase()).filter(Boolean) : [];
+      const rows: any[] = []; let pt = ""; let total: number | null = null; let read = 0;
+      for (let i = 0; i < 10 && read < limit; i++) {
+        const res = await lark(`/open-apis/bitable/v1/apps/${b.appToken}/tables/${table}/records?page_size=500${pt ? "&page_token=" + encodeURIComponent(pt) : ""}`);
+        if (res.code !== 0) return json(200, { ok: false, step: "read rows", lark: { http: res.http, code: res.code, msg: res.msg }, rows_so_far: rows.length });
+        total = res.data?.total ?? total;
+        for (const r of res.data?.items ?? []) {
+          read++;
+          const f: Record<string, string> = {};
+          for (const [k, v] of Object.entries(r.fields ?? {})) { const t = flat(v); if (t !== "") f[k] = t; }
+          if (find.length && !Object.values(f).some((t) => find.some((q) => t.toLowerCase().includes(q)))) continue;
+          rows.push(want ? Object.fromEntries(want.filter((k) => k in f).map((k) => [k, f[k]])) : f);
+        }
+        if (!res.data?.has_more) break; pt = res.data.page_token ?? ""; if (!pt) break;
+      }
+      return json(200, { ok: true, table, total, read, returned: rows.length, rows });
     }
     return json(400, { error: "unknown action" });
   } catch (err) {
