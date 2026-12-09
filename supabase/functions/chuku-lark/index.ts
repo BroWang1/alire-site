@@ -4,9 +4,10 @@
 //       { action: "tables", base: "<Base link or app token>" }   tables, fields and row counts of one Base
 //       { action: "rows", base, table: "tbl...", fields?: [names], find?: [texts], limit?: n }   rows of one table as plain text
 //       { action: "locations", skus: ["TOY-DL-0048", ...] }   shelf locations of those SKUs, from the SKU table
+//       { action: "photos", skus: ["TOY-DL-0048"] }   product photos of those SKUs, as links that work for 24 hours
 // Called with x-sync-key (value in chuku_settings) or by a signed-in allowed user.
-// "locations" alone needs no sign-in: the public label sorter prints shelves on its count page. It answers only
-// for the SKU codes it is given, and only with shelf codes (no names, stock or costs).
+// "locations" and "photos" need no sign-in: the public label sorter shows shelves and product photos on its count
+// list. They answer only for the SKU codes they are given, with shelf codes and photo links (no names, stock or costs).
 import { createClient } from "npm:@supabase/supabase-js@2";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
@@ -92,39 +93,67 @@ function flat(v: any): string {
   return String(v);
 }
 
-// ---- shelf locations by SKU (the one action open without sign-in) ----
+// ---- shelf locations and photos by SKU (the two actions open without sign-in) ----
 const SKU_BASE = "S7m7bso5DaFEyDsX4lZlPuwugpd", SKU_TABLE = "tblsi49Ofp4iR1Ra";
-const F_SKU = "SKU编码 SKU Code", F_LOC = "库位 Locations";
+const F_SKU = "SKU编码 SKU Code", F_LOC = "库位 Locations", F_IMG = "商品图片 Product Image";
 const skuKey = (v: unknown) => String(v ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");   // TOY-BK0141-A = TOY-BK-0141-A
-let shelfCache: { map: Map<string, string[]>; until: number } | null = null;
-async function shelfMap(): Promise<Map<string, string[]>> {
-  if (shelfCache && Date.now() < shelfCache.until) return shelfCache.map;
-  const map = new Map<string, string[]>(); let pt = "";
+type SkuImage = { token: string; name: string; tmp: string };   // tmp: Lark's own "give me a temporary link" address for this file
+type SkuRow = { shelves: string[]; images: SkuImage[] };
+let skuCache: { map: Map<string, SkuRow>; until: number } | null = null;
+async function skuMap(): Promise<Map<string, SkuRow>> {
+  if (skuCache && Date.now() < skuCache.until) return skuCache.map;
+  const map = new Map<string, SkuRow>(); let pt = ""; let n = 0, sawSku = false, sawLoc = false;
   for (let i = 0; i < 20; i++) {
     const res = await lark(`/open-apis/bitable/v1/apps/${SKU_BASE}/tables/${SKU_TABLE}/records?page_size=500${pt ? "&page_token=" + encodeURIComponent(pt) : ""}`);
     if (res.code !== 0) throw new Error(`Lark did not return the SKU table (${res.code ?? res.http}: ${res.msg ?? ""})`);
     for (const r of res.data?.items ?? []) {
+      n++; if (F_SKU in (r.fields ?? {})) sawSku = true; if (F_LOC in (r.fields ?? {})) sawLoc = true;
       const k = skuKey(flat(r.fields?.[F_SKU])); if (!k) continue;
-      const list = flat(r.fields?.[F_LOC]).split(/[,，;、\s]+/).map((x) => x.trim()).filter(Boolean);
-      map.set(k, [...new Set([...(map.get(k) ?? []), ...list])]);
+      const row = map.get(k) ?? { shelves: [], images: [] };
+      for (const x of flat(r.fields?.[F_LOC]).split(/[,，;；、\s]+/).map((x) => x.trim()).filter(Boolean)) if (!row.shelves.includes(x)) row.shelves.push(x);
+      const att = r.fields?.[F_IMG];
+      for (const a of Array.isArray(att) ? att : []) if (a?.file_token && !row.images.some((im) => im.token === a.file_token)) row.images.push({ token: String(a.file_token), name: String(a.name ?? ""), tmp: String(a.tmp_url ?? "") });
+      map.set(k, row);
     }
     if (!res.data?.has_more) break; pt = res.data.page_token ?? ""; if (!pt) break;
   }
-  shelfCache = { map, until: Date.now() + 5 * 60 * 1000 };   // Lark is asked at most once every 5 minutes
+  // A column renamed in Lark must not look like "no shelves anywhere": say so, and the sorter keeps its Boxes column.
+  if (n && (!sawSku || !sawLoc)) throw new Error(`the SKU table has no "${!sawSku ? F_SKU : F_LOC}" column (renamed in Lark?)`);
+  skuCache = { map, until: Date.now() + 5 * 60 * 1000 };   // Lark is asked for the table at most once every 5 minutes
   return map;
+}
+// Links that open the given attachment files without a Lark sign-in, valid for 24 hours. Each file is asked through
+// the address Lark gave with the record (it carries the table permission Lark wants for Base attachments).
+async function tmpLinks(images: SkuImage[]): Promise<{ links: Map<string, string>; err: any }> {
+  const links = new Map<string, string>(); let err: any = null;
+  await Promise.all(images.map(async (im) => {
+    const m = im.tmp.match(/^https?:\/\/[^/]+(\/open-apis\/drive\/v1\/medias\/batch_get_tmp_download_url\?.*)$/);
+    const res = await lark(m ? m[1] : `/open-apis/drive/v1/medias/batch_get_tmp_download_url?file_tokens=${encodeURIComponent(im.token)}`);
+    if (res.code !== 0) { err = { http: res.http, code: res.code, msg: res.msg }; return; }
+    const u = (res.data?.tmp_download_urls ?? []).find((x: any) => x?.tmp_download_url);
+    if (u) links.set(im.token, u.tmp_download_url); else err = err ?? { http: res.http, code: res.code, msg: "Lark returned no link for " + im.name };
+  }));
+  return { links, err };
 }
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
   if (req.method !== "POST") return json(405, { error: "POST only" });
   let body: any = {}; try { body = await req.json(); } catch { body = {}; }
-  if (body?.action === "locations") {
+  if (body?.action === "locations" || body?.action === "photos") {
     try {
-      const asked: string[] = (Array.isArray(body.skus) ? body.skus : []).map((x: unknown) => String(x).slice(0, 60)).filter(Boolean).slice(0, 500);
-      const map = await shelfMap();
-      const locations: Record<string, string[]> = {}; const known: string[] = [];
-      for (const sku of asked) { const hit = map.get(skuKey(sku)); if (hit) { known.push(sku); if (hit.length) locations[sku] = hit; } }
-      return json(200, { ok: true, asked: asked.length, known, locations });
+      const asked: string[] = (Array.isArray(body.skus) ? body.skus : []).map((x: unknown) => String(x).slice(0, 60)).filter(Boolean).slice(0, body.action === "photos" ? 20 : 500);
+      const map = await skuMap();
+      if (body.action === "locations") {
+        const locations: Record<string, string[]> = {}; const known: string[] = []; const with_photo: string[] = [];
+        for (const sku of asked) { const hit = map.get(skuKey(sku)); if (!hit) continue; known.push(sku); if (hit.shelves.length) locations[sku] = hit.shelves; if (hit.images.length) with_photo.push(sku); }
+        return json(200, { ok: true, asked: asked.length, known, locations, with_photo });
+      }
+      const want = asked.map((sku) => ({ sku, images: (map.get(skuKey(sku))?.images ?? []).slice(0, 4) }));
+      const { links, err } = await tmpLinks(want.flatMap((w) => w.images));
+      const photos: Record<string, { name: string; url: string }[]> = {};
+      for (const w of want) photos[w.sku] = w.images.filter((im) => links.has(im.token)).map((im) => ({ name: im.name, url: links.get(im.token)! }));
+      return json(200, { ok: !err || links.size > 0, asked: asked.length, photos, lark: err });
     } catch (err) {
       return json(200, { ok: false, error: String((err as any)?.message ?? err) });
     }
@@ -172,7 +201,7 @@ Deno.serve(async (req) => {
       const find: string[] = Array.isArray(body.find) ? body.find.map((x: any) => String(x).toLowerCase()).filter(Boolean) : [];
       const rows: any[] = []; let pt = ""; let total: number | null = null; let read = 0;
       for (let i = 0; i < 10 && read < limit; i++) {
-        const res = await lark(`/open-apis/bitable/v1/apps/${b.appToken}/tables/${table}/records?page_size=500${pt ? "&page_token=" + encodeURIComponent(pt) : ""}`);
+        const res = await lark(`/open-apis/bitable/v1/apps/${b.appToken}/tables/${table}/records?page_size=${Math.min(500, limit - read)}${pt ? "&page_token=" + encodeURIComponent(pt) : ""}`);
         if (res.code !== 0) return json(200, { ok: false, step: "read rows", lark: { http: res.http, code: res.code, msg: res.msg }, rows_so_far: rows.length });
         total = res.data?.total ?? total;
         for (const r of res.data?.items ?? []) {

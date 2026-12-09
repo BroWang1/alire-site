@@ -62,6 +62,13 @@ table{border-collapse:collapse;width:100%;font-size:14px}
 th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top}
 th{font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);font-weight:600;background:var(--bg);position:sticky;top:0}
 td.num,th.num{text-align:right;font-family:var(--mono);font-variant-numeric:tabular-nums;white-space:nowrap}
+/* product count: a product with a photo in Lark is a button; its photo opens in a row right under it */
+.pname{all:unset;cursor:pointer;text-decoration:underline dotted var(--accent);text-decoration-thickness:1.5px;text-underline-offset:3px}
+.pname:hover,.pname[aria-expanded="true"]{color:var(--accent);text-decoration-style:solid}
+.pname:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:3px}
+tr.photoRow td{background:var(--bg);padding:10px}
+.photos{display:flex;flex-wrap:wrap;gap:10px;color:var(--muted);font-size:13px}
+.photos img{max-width:min(100%,320px);max-height:320px;border-radius:8px;border:1px solid var(--line);background:#fff;display:block}
 tr.group td{background:var(--accent-soft);font-weight:600;border-top:1px solid var(--line-strong)}
 tr.group td .pile{font-weight:400;color:var(--muted);margin-left:8px}
 td.user{font-family:var(--mono);font-size:13px}
@@ -142,6 +149,7 @@ td.user{font-family:var(--mono);font-size:13px}
     <div id="notes" class="stack" style="gap:8px"></div>
     <details id="countBox" open>
       <summary style="cursor:pointer;font-weight:600">Product count (units to pull)</summary>
+      <p class="status" id="photoHint" hidden style="margin-top:6px">Click an underlined product to see its photo. Click anywhere else to close it. Hold ⌘ (Mac) or Ctrl while clicking to keep several photos open.</p>
       <div class="tablewrap" style="margin-top:8px"><table id="countTable"><thead><tr><th class="num">Units</th><th>Product</th><th class="num" id="countCol3">Boxes</th></tr></thead><tbody></tbody></table></div>
     </details>
     <div class="tablewrap"><table id="table"><thead><tr>
@@ -157,6 +165,7 @@ td.user{font-family:var(--mono);font-size:13px}
     <p><b>The order</b> is 1-SKU boxes, then 2-SKU, and so on. Inside each, boxes with the same contents sit together, biggest pile first (or A to Z). Within a pile, customers A to Z.</p>
     <p><b>Local pickup</b> slips, marked LOCAL PICKUP in their header, have no label. When included they sit together at the end and count in the product count; untick the option to leave them out of the PDF, the count and the index.</p>
     <p><b>Shelf locations.</b> When slip rows print a SKU under the order number, the product count shows the shelf for that SKU, read from the Lark SKU table. Where there is no shelf to show it says why: “no SKU” (the slip printed none), “no shelf” (Lark has the SKU but its location is empty) or “not in Lark”. If no slip has a SKU, or Lark cannot be reached, the count shows how many boxes hold each product instead.</p>
+    <p><b>Photos.</b> A product whose SKU has a photo in the Lark SKU table is underlined in the product count. Click it to see the photo; click anywhere else to close it; hold ⌘ or Ctrl while clicking to keep several open.</p>
     <p><b>An old count page</b> at the front of a PDF you already sorted is left out, and a fresh one is made.</p>
     <p>Every slip’s own item total is compared with the rows read from it. A box where they differ is flagged, never dropped.</p>
   </section>
@@ -267,9 +276,14 @@ td.user{font-family:var(--mono);font-size:13px}
         const segs = t.trim().split(/\s{3,}/);
         const skuSeg = segs.find(x => /^SKU\s+\S/.test(x));   // "SKU TOY-DL-0032", printed under the order number
         if (skuSeg && !cur.sku) cur.sku = skuSeg.replace(/^SKU\s+/, '').trim();
+        // A long code is wrapped by Whatnot: the word SKU ends one line and the code ends the next.
+        const last = segs[segs.length - 1]; let attrOnly = false;
+        if (cur.skuWrap && !cur.sku && /^\S+$/.test(last) && (segs.length > 1 || /^[A-Z0-9]+(-[A-Z0-9]+)+$/i.test(last))) { cur.sku = last; attrOnly = segs.length === 1; }
+        cur.skuWrap = !cur.sku && last === 'SKU';
+        if (cur.skuWrap && segs.length === 1) attrOnly = true;
         const seg = segs[0];
         if (cur.priceCents === null && cents(t) !== null && /\$/.test(t.trim().split(/\s{3,}/).pop())) cur.priceCents = cents(t.trim().split(/\s{3,}/).pop());
-        if (!/^\$?\d/.test(seg) && seg !== skuSeg) cur.name += ' ' + seg;
+        if (!/^\$?\d/.test(seg) && seg !== skuSeg && !attrOnly) cur.name += ' ' + seg;
       }
     }
     for (const it of items) { it.product = productOf(it.name); const lm = it.name.match(/#\s*(\d+)\b/); it.lot = lm ? parseInt(lm[1], 10) : null; }
@@ -414,7 +428,23 @@ td.user{font-family:var(--mono);font-size:13px}
     const ctb = $('countTable').querySelector('tbody'); ctb.innerHTML = '';
     const showLoc = loc.status === 'ok';
     $('countCol3').textContent = showLoc ? 'Location' : 'Boxes';
-    for (const c of counts) { const tr = document.createElement('tr'); tr.innerHTML = `<td class="num">${c.units}</td><td>${esc(c.product)}</td><td class="num">${showLoc ? (esc(locOf(c).join(', ')) || `<span style="color:var(--muted)">${whyNoLoc(c)}</span>`) : c.boxes}</td>`; ctb.appendChild(tr); }
+    $('photoHint').hidden = !counts.some(hasPhoto);
+    for (const c of counts) {
+      const tr = document.createElement('tr');
+      const locCell = showLoc
+        ? `<td class="num" style="white-space:normal">${locOf(c).map(l => `<span style="white-space:nowrap">${esc(l)}</span>`).join(', ') || `<span style="color:var(--muted)">${whyNoLoc(c)}</span>`}</td>`
+        : `<td class="num">${c.boxes}</td>`;
+      tr.innerHTML = `<td class="num">${c.units}</td><td></td>${locCell}`;
+      const cell = tr.children[1];
+      if (hasPhoto(c)) {
+        const b = document.createElement('button'); b.type = 'button'; b.className = 'pname'; b.textContent = c.product; b.title = 'Show photo';
+        b.setAttribute('aria-expanded', 'false');
+        b.addEventListener('click', e => togglePhoto(c, tr, e.metaKey || e.ctrlKey || e.shiftKey));
+        cell.appendChild(b);
+      } else cell.textContent = c.product;
+      ctb.appendChild(tr);
+      if (openPhotos.has(c.product)) { if (hasPhoto(c)) showPhotoRow(c, tr); else openPhotos.delete(c.product); }
+    }
     const tot = document.createElement('tr'); tot.innerHTML = `<td class="num"><b>${counts.reduce((a, c) => a + c.units, 0)}</b></td><td><b>Total units, ${counts.length} products</b></td><td class="num"><b>${sorted.length}${showLoc ? ' boxes' : ''}</b></td>`; ctb.appendChild(tot);
     showLocNote();
 
@@ -441,35 +471,85 @@ td.user{font-family:var(--mono);font-size:13px}
   // Lark SKU table through the chuku-lark function (read only, shelf codes only, no sign-in needed).
   // If no slip has a SKU, or Lark cannot be read, the count page keeps its Boxes column and says why.
   const skuKey = v => String(v || '').toUpperCase().replace(/[^A-Z0-9]/g, '');   // TOY-BK0141-A and TOY-BK-0141-A are the same SKU
-  const noLoc = (status, note) => ({ status, map: new Map(), known: new Set(), note: note || '' });
+  const noLoc = (status, note) => ({ status, map: new Map(), known: new Set(), photo: new Set(), note: note || '' });
   let loc = noLoc('off');                       // off | loading | ok | error
   let locPromise = Promise.resolve();
-  function setLocations(locations, known) {     // locations: { sku: [shelf, ...] }, known: skus that exist in Lark
+  let dropSeq = 0;                              // goes up with every PDF dropped; an answer for an older drop is ignored
+  function setLocations(locations, known, withPhoto) {   // locations: { sku: [shelf, ...] }, known: skus that exist in Lark
     const map = new Map();
     for (const [k, list] of Object.entries(locations || {})) { const v = (Array.isArray(list) ? list : [list]).map(x => String(x).trim()).filter(Boolean); if (v.length) map.set(skuKey(k), v); }
-    loc = { status: 'ok', map, known: new Set([...(known || []), ...Object.keys(locations || {})].map(skuKey)), note: '' };
+    loc = { status: 'ok', map, known: new Set([...(known || []), ...Object.keys(locations || {})].map(skuKey)), photo: new Set((withPhoto || []).map(skuKey)), note: '' };
   }
   const locOf = c => { const out = []; for (const k of c.skus || []) for (const l of (loc.map.get(skuKey(k)) || [])) if (!out.includes(l)) out.push(l); return out; };
   // Why a product has no shelf to show: the slip printed no SKU, Lark does not have that SKU, or Lark has it with no shelf.
   const whyNoLoc = c => !(c.skus || []).length ? 'no SKU' : (c.skus.some(k => loc.known.has(skuKey(k))) ? 'no shelf' : 'not in Lark');
-  async function loadLocations() {
-    const forState = state;
-    const skus = [...new Set(forState.shipments.flatMap(s => s.items.map(it => it.sku).filter(Boolean)))];
-    if (!CHUKU_URL || !CHUKU_KEY || !skus.length) { loc = noLoc('off'); render(); return; }
-    loc = noLoc('loading'); showLocNote();
-    let next;
+  async function larkCall(body) {               // one read-only question to chuku-lark, given up after 8 seconds
+    const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), 8000);
     try {
       const r = await fetch(CHUKU_URL.replace(/\/$/, '') + '/functions/v1/chuku-lark', {
         method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + CHUKU_KEY, apikey: CHUKU_KEY },
-        body: JSON.stringify({ action: 'locations', skus }),
+        body: JSON.stringify(body), signal: ctl.signal,
       });
       const b = await r.json().catch(() => ({}));
-      if (!r.ok || !b.ok) throw new Error(b.error || 'HTTP ' + r.status);
-      next = () => setLocations(b.locations, b.known);
-    } catch (e) { const note = String((e && e.message) || e); next = () => { loc = noLoc('error', note); }; }
-    if (state !== forState) return;             // another PDF was dropped meanwhile; its own lookup decides
+      if (!r.ok || !b.ok) throw new Error(b.error || (b.lark && b.lark.msg) || 'HTTP ' + r.status);
+      return b;
+    } catch (e) { throw (e && e.name === 'AbortError') ? new Error('no answer after 8 seconds') : e; }
+    finally { clearTimeout(timer); }
+  }
+  async function loadLocations(seq) {
+    const skus = [...new Set(state.shipments.flatMap(s => s.items.map(it => it.sku).filter(Boolean)))];
+    if (!CHUKU_URL || !CHUKU_KEY || !skus.length) { loc = noLoc('off'); render(); return; }
+    loc = noLoc('loading'); showLocNote();
+    let next;
+    try { const b = await larkCall({ action: 'locations', skus }); next = () => setLocations(b.locations, b.known, b.with_photo); }
+    catch (e) { const note = String((e && e.message) || e); next = () => { loc = noLoc('error', note); }; }
+    if (seq !== dropSeq) return;                // another PDF was dropped meanwhile; its own lookup decides
     next(); render();
   }
+
+  // ---------- product photos (Lark, read through Chuku) ----------
+  // A product whose SKU has a photo in Lark is a button in the count list. A click opens its photo in a row under it
+  // and closes any other; a click anywhere else closes them all; a click with Cmd, Ctrl or Shift held keeps the others.
+  const openPhotos = new Set();                 // product names whose photo row is open
+  const photoCache = new Map();                 // SKUs -> promise of [{ name, url }]; links from Lark work for 24 hours
+  const hasPhoto = c => (c.skus || []).some(k => loc.photo.has(skuKey(k)));
+  function photosFor(c) {
+    const skus = c.skus.filter(k => loc.photo.has(skuKey(k))), key = skus.map(skuKey).join('|');
+    if (!photoCache.has(key)) {
+      const p = larkCall({ action: 'photos', skus }).then(b => { const out = []; for (const k of skus) for (const x of ((b.photos || {})[k] || [])) if (x && x.url && !out.some(o => o.url === x.url)) out.push(x); return out; });
+      p.catch(() => photoCache.delete(key));    // a failed try is not remembered, so the next click asks again
+      photoCache.set(key, p);
+    }
+    return photoCache.get(key);
+  }
+  function closePhotos() {
+    openPhotos.clear();
+    for (const r of document.querySelectorAll('#countTable tr.photoRow')) r.remove();
+    for (const b of document.querySelectorAll('#countTable .pname[aria-expanded="true"]')) b.setAttribute('aria-expanded', 'false');
+  }
+  function showPhotoRow(c, tr) {
+    const row = document.createElement('tr'); row.className = 'photoRow';
+    row.innerHTML = '<td></td><td colspan="2"><div class="photos">Loading photo…</div></td>';
+    tr.after(row); tr.photoRow = row;
+    const btn = tr.querySelector('.pname'); if (btn) btn.setAttribute('aria-expanded', 'true');
+    const box = row.querySelector('.photos');
+    photosFor(c).then(list => {
+      if (!row.isConnected) return;
+      box.textContent = list.length ? '' : 'Lark did not return a photo for this product.';
+      for (const ph of list) {
+        const img = document.createElement('img'); img.alt = c.product; img.src = ph.url;
+        img.addEventListener('error', () => img.replaceWith(document.createTextNode('This photo could not be shown' + (ph.name ? ' (' + ph.name + ')' : '') + '. ')));
+        box.appendChild(img);
+      }
+    }).catch(e => { if (row.isConnected) box.textContent = 'Could not load the photo: ' + ((e && e.message) || e); });
+  }
+  function togglePhoto(c, tr, keepOthers) {
+    const wasOpen = openPhotos.has(c.product);
+    if (!keepOthers) closePhotos();
+    else if (wasOpen) { openPhotos.delete(c.product); if (tr.photoRow) tr.photoRow.remove(); tr.querySelector('.pname').setAttribute('aria-expanded', 'false'); }
+    if (!wasOpen) { openPhotos.add(c.product); showPhotoRow(c, tr); }
+  }
+  document.addEventListener('click', e => { if (openPhotos.size && !e.target.closest('#countTable .pname, #countTable tr.photoRow')) closePhotos(); });
   function showLocNote() {
     const el = $('locNote'); if (!el) return;
     if (loc.status === 'loading') el.textContent = 'Reading shelf locations from Lark…';
@@ -483,7 +563,7 @@ td.user{font-family:var(--mono);font-size:13px}
         (noShelf.length ? ` No shelf entered yet: ${noShelf.join(', ')}.` : '') + (unknown.length ? ` Not in Lark: ${unknown.join(', ')}.` : '');
     } else el.textContent = '';
   }
-  window.labelSorterSetLocations = (locations, known) => { setLocations(locations, known); if (state) render(); };   // for testing
+  window.labelSorterSetLocations = (locations, known, withPhoto) => { setLocations(locations, known, withPhoto); if (state) render(); };   // for testing
 
   // ---------- page rendering (thumbnails + viewer) ----------
   const renderQueue = new Map();
@@ -595,10 +675,12 @@ td.user{font-family:var(--mono);font-size:13px}
   // ---------- output ----------
   async function buildPdf() {
     const { PDFDocument } = PDFLib;
-    const src = await PDFDocument.load(state.bytes.slice(0));
+    const st = state;
+    const src = await PDFDocument.load(st.bytes.slice(0));
     const out = await PDFDocument.create();
     if ($('countPage').checked) {
-      await Promise.race([locPromise, new Promise(r => setTimeout(r, 8000))]);   // give the shelf lookup a moment to finish
+      await Promise.race([locPromise, new Promise(r => setTimeout(r, 9000))]);   // let the shelf lookup finish (it gives up by itself after 8 s)
+      if (state !== st) throw new Error('another PDF was dropped while this one was being built. Save again');
       await addCountPages(out);
     }
     const seq = [];
@@ -629,7 +711,7 @@ td.user{font-family:var(--mono);font-size:13px}
     const packLoc = (list, maxW) => {            // "D-1-01, D-2-01," then the next line, as many per line as fit
       if (!list.length) return [];
       const lines = []; let cur = '';
-      for (const l of list.map(safe)) { const t = cur ? cur + ', ' + l : l; if (!cur || bold.widthOfTextAtSize(t + ',', size) <= maxW) cur = t; else { lines.push(cur + ','); cur = l; } }
+      list.map(safe).forEach((l, i, a) => { const t = cur ? cur + ', ' + l : l; if (!cur || bold.widthOfTextAtSize(t + (i < a.length - 1 ? ',' : ''), size) <= maxW) cur = t; else { lines.push(cur + ','); cur = l; } });
       lines.push(cur); return lines;
     };
     let colW = 28;
@@ -655,7 +737,7 @@ td.user{font-family:var(--mono);font-size:13px}
       const rowsN = Math.max(lines.length, right.length, 1);
       if (y - rowsN * lh < M + 14) newPage();
       page.drawText(String(c.units), { x: M + 2, y, size: 11, font: bold });
-      right.forEach((ln, i) => page.drawText(ln, { x: colX, y: y - i * lh, size, font: showLoc ? bold : font }));
+      right.forEach((ln, i) => { const f = showLoc ? bold : font, w = f.widthOfTextAtSize(ln, size); page.drawText(ln, { x: colX, y: y - i * lh, size: w > colW ? size * colW / w : size, font: f }); });
       if (why) page.drawText(why, { x: colX, y, size: 8, font, color: rgb(.45, .45, .45) });
       lines.forEach((ln, i) => page.drawText(ln, { x: M + 40, y: y - i * lh, size, font }));
       y -= rowsN * lh + 3;
@@ -713,12 +795,16 @@ td.user{font-family:var(--mono);font-size:13px}
     if (!/pdf$/i.test(file.name) && file.type !== 'application/pdf') { status.textContent = 'That is not a PDF.'; return; }
     fileinfo.textContent = `${file.name} · ${(file.size / 1048576).toFixed(1)} MB`;
     results.hidden = true;
+    const seq = ++dropSeq;                      // anything still loading for an earlier PDF is ignored from here on
+    closePhotos();
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
-      state = await analyze(bytes, file.name);
+      const read = await analyze(bytes, file.name);
+      if (seq !== dropSeq) return;              // a newer PDF was dropped while this one was being read
+      state = read; loc = noLoc('off');
       if (!state.shipments.length) { status.textContent = 'No Whatnot packing slips found in this PDF. It needs slip pages that start with “Whatnot Packing Slip”.'; return; }
       render();
-      locPromise = loadLocations();
+      locPromise = loadLocations(seq);
       if (CHUKU_URL) {
         const pl = chukuPayload();
         chukuLog('sorter_drop', { file: state.name, pages: state.pageCount, shipments: state.shipments.length, items: pl.shipments.reduce((a, s) => a + s.items.length, 0), pickups: state.shipments.filter(x => x.pickup).length }, pl.shop);
