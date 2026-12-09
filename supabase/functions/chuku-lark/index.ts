@@ -122,17 +122,32 @@ async function skuMap(): Promise<Map<string, SkuRow>> {
   skuCache = { map, until: Date.now() + 5 * 60 * 1000 };   // Lark is asked for the table at most once every 5 minutes
   return map;
 }
-// Links that open the given attachment files without a Lark sign-in, valid for 24 hours. Each file is asked through
-// the address Lark gave with the record (it carries the table permission Lark wants for Base attachments).
+// Links that open the given attachment files without a Lark sign-in. Lark's links are valid for 24 hours; each one is
+// remembered here for 12, so repeat questions cost no Lark calls. Each file is asked through the address Lark gave with
+// the record (it carries the table permission Lark wants for Base attachments), at most 4 files at a time.
+const linkCache = new Map<string, { url: string; until: number }>();
 async function tmpLinks(images: SkuImage[]): Promise<{ links: Map<string, string>; err: any }> {
-  const links = new Map<string, string>(); let err: any = null;
-  await Promise.all(images.map(async (im) => {
-    const m = im.tmp.match(/^https?:\/\/[^/]+(\/open-apis\/drive\/v1\/medias\/batch_get_tmp_download_url\?.*)$/);
-    const res = await lark(m ? m[1] : `/open-apis/drive/v1/medias/batch_get_tmp_download_url?file_tokens=${encodeURIComponent(im.token)}`);
-    if (res.code !== 0) { err = { http: res.http, code: res.code, msg: res.msg }; return; }
-    const u = (res.data?.tmp_download_urls ?? []).find((x: any) => x?.tmp_download_url);
-    if (u) links.set(im.token, u.tmp_download_url); else err = err ?? { http: res.http, code: res.code, msg: "Lark returned no link for " + im.name };
-  }));
+  const links = new Map<string, string>(); let err: any = null; const now = Date.now();
+  const todo: SkuImage[] = [];
+  for (const im of images) {
+    const hit = linkCache.get(im.token);
+    if (hit && hit.until > now) links.set(im.token, hit.url);
+    else if (!todo.some((t) => t.token === im.token)) todo.push(im);
+  }
+  let next = 0;
+  const worker = async () => {
+    while (next < todo.length) {
+      const im = todo[next++];
+      const m = im.tmp.match(/^https?:\/\/[^/]+(\/open-apis\/drive\/v1\/medias\/batch_get_tmp_download_url\?.*)$/);
+      const res = await lark(m ? m[1] : `/open-apis/drive/v1/medias/batch_get_tmp_download_url?file_tokens=${encodeURIComponent(im.token)}`);
+      if (res.code !== 0) { err = { http: res.http, code: res.code, msg: res.msg }; continue; }
+      const u = (res.data?.tmp_download_urls ?? []).find((x: any) => x?.tmp_download_url);
+      if (u) { links.set(im.token, u.tmp_download_url); linkCache.set(im.token, { url: u.tmp_download_url, until: Date.now() + 12 * 3600 * 1000 }); }
+      else err = err ?? { http: res.http, code: res.code, msg: "Lark returned no link for " + im.name };
+    }
+  };
+  await Promise.all([worker(), worker(), worker(), worker()]);
+  if (linkCache.size > 5000) linkCache.clear();   // keeps memory small; links are simply asked again
   return { links, err };
 }
 
@@ -153,7 +168,7 @@ Deno.serve(async (req) => {
       const { links, err } = await tmpLinks(want.flatMap((w) => w.images));
       const photos: Record<string, { name: string; url: string }[]> = {};
       for (const w of want) photos[w.sku] = w.images.filter((im) => links.has(im.token)).map((im) => ({ name: im.name, url: links.get(im.token)! }));
-      return json(200, { ok: !err || links.size > 0, asked: asked.length, photos, lark: err });
+      return json(200, { ok: !err || links.size > 0, asked: asked.length, photos, incomplete: !!err, lark: err });   // incomplete: some photo could not be linked; the page asks again next time
     } catch (err) {
       return json(200, { ok: false, error: String((err as any)?.message ?? err) });
     }

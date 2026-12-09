@@ -67,7 +67,7 @@ td.num,th.num{text-align:right;font-family:var(--mono);font-variant-numeric:tabu
 .pname:hover,.pname[aria-expanded="true"]{color:var(--accent);text-decoration-style:solid}
 .pname:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:3px}
 tr.photoRow td{background:var(--bg);padding:10px}
-.photos{display:flex;flex-wrap:wrap;gap:10px;color:var(--muted);font-size:13px}
+.photos{display:flex;flex-wrap:wrap;align-items:flex-start;gap:10px;color:var(--muted);font-size:13px}
 .photos img{max-width:min(100%,320px);max-height:320px;border-radius:8px;border:1px solid var(--line);background:#fff;display:block}
 tr.group td{background:var(--accent-soft);font-weight:600;border-top:1px solid var(--line-strong)}
 tr.group td .pile{font-weight:400;color:var(--muted);margin-left:8px}
@@ -297,12 +297,13 @@ td.user{font-family:var(--mono);font-size:13px}
     return { user, declared: declaredLine ? parseInt(declaredLine[1], 10) : null, items, head, foot };
   }
 
-  async function analyze(bytes, name) {
-    status.textContent = 'Reading pages…';
+  async function analyze(bytes, name, seq) {
+    if (seq === dropSeq) status.textContent = 'Reading pages…';
     const pdf = await pdfjsLib.getDocument({ data: bytes.slice(0) }).promise;
     const n = pdf.numPages;
     const pages = [];
     for (let p = 1; p <= n; p++) {
+      if (seq !== dropSeq) return null;         // a newer PDF was dropped: stop reading, leave the status line alone
       const page = await pdf.getPage(p);
       const lines = await pageLines(page);
       const first = lines.length ? lines[0].text.trim() : '';
@@ -497,30 +498,41 @@ td.user{font-family:var(--mono);font-size:13px}
     finally { clearTimeout(timer); }
   }
   async function loadLocations(seq) {
+    const forState = state;
     const skus = [...new Set(state.shipments.flatMap(s => s.items.map(it => it.sku).filter(Boolean)))];
     if (!CHUKU_URL || !CHUKU_KEY || !skus.length) { loc = noLoc('off'); render(); return; }
     loc = noLoc('loading'); showLocNote();
     let next;
     try { const b = await larkCall({ action: 'locations', skus }); next = () => setLocations(b.locations, b.known, b.with_photo); }
     catch (e) { const note = String((e && e.message) || e); next = () => { loc = noLoc('error', note); }; }
-    if (seq !== dropSeq) return;                // another PDF was dropped meanwhile; its own lookup decides
-    next(); render();
+    if (state !== forState) return;             // another PDF replaced this one; its own lookup decides
+    next();
+    if (seq === dropSeq) render(); else showLocNote();   // a later drop is being read or could not be read: keep the answer, do not re-show results
   }
 
   // ---------- product photos (Lark, read through Chuku) ----------
   // A product whose SKU has a photo in Lark is a button in the count list. A click opens its photo in a row under it
   // and closes any other; a click anywhere else closes them all; a click with Cmd, Ctrl or Shift held keeps the others.
   const openPhotos = new Set();                 // product names whose photo row is open
-  const photoCache = new Map();                 // SKUs -> promise of [{ name, url }]; links from Lark work for 24 hours
+  const photoCache = new Map();                 // SKUs -> { at, p: promise of [{ name, url }] }
   const hasPhoto = c => (c.skus || []).some(k => loc.photo.has(skuKey(k)));
+  const PHOTO_TTL = 12 * 3600 * 1000;           // Lark's links work for 24 hours; ask again after 12
+  const photoKey = c => c.skus.filter(k => loc.photo.has(skuKey(k))).map(skuKey).join('|');
   function photosFor(c) {
-    const skus = c.skus.filter(k => loc.photo.has(skuKey(k))), key = skus.map(skuKey).join('|');
-    if (!photoCache.has(key)) {
-      const p = larkCall({ action: 'photos', skus }).then(b => { const out = []; for (const k of skus) for (const x of ((b.photos || {})[k] || [])) if (x && x.url && !out.some(o => o.url === x.url)) out.push(x); return out; });
-      p.catch(() => photoCache.delete(key));    // a failed try is not remembered, so the next click asks again
-      photoCache.set(key, p);
-    }
-    return photoCache.get(key);
+    const skus = c.skus.filter(k => loc.photo.has(skuKey(k))), key = photoKey(c);
+    const hit = photoCache.get(key);
+    if (hit && Date.now() - hit.at < PHOTO_TTL) return hit.p;
+    const entry = { at: Date.now(), p: null };
+    const forget = () => { if (photoCache.get(key) === entry) photoCache.delete(key); };
+    entry.p = larkCall({ action: 'photos', skus }).then(b => {
+      const out = [];
+      for (const k of skus) for (const x of ((b.photos || {})[k] || [])) if (x && x.url && !out.some(o => o.url === x.url)) out.push(x);
+      if (b.lark || b.incomplete) forget();     // some links were missing: show what came, but ask again next time
+      return out;
+    });
+    entry.p.catch(forget);                      // a failed try is not remembered, so the next click asks again
+    photoCache.set(key, entry);
+    return entry.p;
   }
   function closePhotos() {
     openPhotos.clear();
@@ -538,7 +550,7 @@ td.user{font-family:var(--mono);font-size:13px}
       box.textContent = list.length ? '' : 'Lark did not return a photo for this product.';
       for (const ph of list) {
         const img = document.createElement('img'); img.alt = c.product; img.src = ph.url;
-        img.addEventListener('error', () => img.replaceWith(document.createTextNode('This photo could not be shown' + (ph.name ? ' (' + ph.name + ')' : '') + '. ')));
+        img.addEventListener('error', () => { photoCache.delete(photoKey(c)); img.replaceWith(document.createTextNode('This photo could not be shown' + (ph.name ? ' (' + ph.name + ')' : '') + '. Click the product again to retry. ')); });
         box.appendChild(img);
       }
     }).catch(e => { if (row.isConnected) box.textContent = 'Could not load the photo: ' + ((e && e.message) || e); });
@@ -678,14 +690,13 @@ td.user{font-family:var(--mono);font-size:13px}
     const st = state;
     const src = await PDFDocument.load(st.bytes.slice(0));
     const out = await PDFDocument.create();
-    if ($('countPage').checked) {
-      await Promise.race([locPromise, new Promise(r => setTimeout(r, 9000))]);   // let the shelf lookup finish (it gives up by itself after 8 s)
-      if (state !== st) throw new Error('another PDF was dropped while this one was being built. Save again');
-      await addCountPages(out);
-    }
+    const withCount = $('countPage').checked;
+    if (withCount) await Promise.race([locPromise, new Promise(r => setTimeout(r, 9000))]);   // let the shelf lookup finish (it gives up by itself after 8 s)
+    if (state !== st) throw new Error('another PDF was dropped while this one was being built. Save again');
+    if (withCount) await addCountPages(out);
     const seq = [];
-    for (const s of state.order) { for (const p of s.slipPages) seq.push(p - 1); if (s.labelPage) seq.push(s.labelPage - 1); }
-    for (const p of state.loose) seq.push(p - 1);
+    for (const s of st.order) { for (const p of s.slipPages) seq.push(p - 1); if (s.labelPage) seq.push(s.labelPage - 1); }
+    for (const p of st.loose) seq.push(p - 1);
     const pages = await out.copyPages(src, seq);
     for (const pg of pages) out.addPage(pg);
     return await out.save();
@@ -777,7 +788,7 @@ td.user{font-family:var(--mono);font-size:13px}
   async function saveSortedPdf(btn) {
     if (!state) return;
     btn.disabled = true; const old = btn.textContent; btn.textContent = 'Building…'; status.textContent = 'Building PDF…';
-    try { const bytes = await buildPdf(); await saveFile(baseName() + '-sorted.pdf', new Blob([bytes], { type: 'application/pdf' }), 'application/pdf'); }
+    try { const name = baseName() + '-sorted.pdf'; const bytes = await buildPdf(); await saveFile(name, new Blob([bytes], { type: 'application/pdf' }), 'application/pdf'); }
     catch (e) { status.textContent = 'Could not build the PDF: ' + (e && e.message || e); }
     btn.disabled = false; btn.textContent = old;
     if (btn === $('vSave')) vTitle.textContent = status.textContent + ' — ' + vTitle.textContent.replace(/^.*? — /, '');
@@ -799,7 +810,7 @@ td.user{font-family:var(--mono);font-size:13px}
     closePhotos();
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
-      const read = await analyze(bytes, file.name);
+      const read = await analyze(bytes, file.name, seq);
       if (seq !== dropSeq) return;              // a newer PDF was dropped while this one was being read
       state = read; loc = noLoc('off');
       if (!state.shipments.length) { status.textContent = 'No Whatnot packing slips found in this PDF. It needs slip pages that start with “Whatnot Packing Slip”.'; return; }
@@ -813,7 +824,7 @@ td.user{font-family:var(--mono);font-size:13px}
         chukuStore().then(res => { stored.textContent = res ? `Stored: ${res.shipments} shipments, ${res.items} items (${res.new_shipments} new).` : ''; })
                     .catch(e => { stored.textContent = 'Not stored: ' + (e.message || e); });
       }
-    } catch (e) { status.textContent = 'Could not read this PDF: ' + (e && e.message || e); }
+    } catch (e) { if (seq !== dropSeq) return; status.textContent = 'Could not read this PDF: ' + (e && e.message || e); }
   }
   window.labelSorterLoad = handleFile; // for testing with a Blob/File
   window.labelSorterBuild = buildPdf;
