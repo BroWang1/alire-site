@@ -196,7 +196,7 @@ async function storedPhotos(): Promise<Map<string, string>> {
 const neverCopy = new Set<string>();
 async function copyPhoto(im: SkuImage, link: string, names: Map<string, string>): Promise<string | null> {
   if (!/^[A-Za-z0-9_-]{6,80}$/.test(im.token)) { neverCopy.add(im.token); return ""; }
-  const r = await fetch(link);
+  const r = await fetch(link, { signal: AbortSignal.timeout(8000) });
   if (!r.ok) { await r.body?.cancel(); return null; }
   if (Number(r.headers.get("content-length") ?? 0) > MAX_PHOTO) { await r.body?.cancel(); neverCopy.add(im.token); return ""; }
   const bytes = new Uint8Array(await r.arrayBuffer());
@@ -211,6 +211,7 @@ async function copyPhoto(im: SkuImage, link: string, names: Map<string, string>)
 async function photoUrls(images: SkuImage[]): Promise<{ urls: Map<string, string>; err: any; storage: string | null; copied: number }> {
   const uniq: SkuImage[] = []; for (const im of images) if (!uniq.some((u) => u.token === im.token)) uniq.push(im);
   const urls = new Map<string, string>(); let names = new Map<string, string>(); let storage: string | null = null; let copied = 0;
+  const stopAt = Date.now() + 12000; let left = 0;   // copying gets 12 s (the page gives up after 30); the rest is copied on a later ask
   try { names = await storedPhotos(); } catch (e) { storage = String((e as any)?.message ?? e); }
   const missing = uniq.filter((im) => !names.has(im.token));
   const { links, err } = missing.length ? await tmpLinks(missing) : { links: new Map<string, string>(), err: null };
@@ -218,12 +219,17 @@ async function photoUrls(images: SkuImage[]): Promise<{ urls: Map<string, string
     const todo = missing.filter((im) => links.has(im.token) && !neverCopy.has(im.token)); let next = 0;
     const worker = async () => {
       while (next < todo.length) {
+        if (Date.now() > stopAt) { left = todo.length - next; next = todo.length; break; }
         const im = todo[next++];
-        try { const made = await copyPhoto(im, links.get(im.token)!, names); if (made) copied++; else if (made === null) storage = storage ?? "a photo could not be copied: " + im.name; }
-        catch (e) { storage = storage ?? String((e as any)?.message ?? e); }
+        try {
+          // a copy that hangs counts as failed after 8 s; that photo keeps its Lark link for now
+          const made = await Promise.race([copyPhoto(im, links.get(im.token)!, names), new Promise<null>((r) => setTimeout(() => r(null), 8000))]);
+          if (made) copied++; else if (made === null) storage = storage ?? "a photo could not be copied: " + im.name;
+        } catch (e) { storage = storage ?? String((e as any)?.message ?? e); }
       }
     };
     await Promise.all([worker(), worker(), worker(), worker()]);
+    if (left) storage = storage ?? left + " photos are not copied yet";
   }
   for (const im of uniq) { const n = names.get(im.token); if (n) urls.set(im.token, publicUrl(n)); else if (links.has(im.token)) urls.set(im.token, links.get(im.token)!); }
   return { urls, err, storage, copied };

@@ -153,6 +153,11 @@ td.user{font-family:var(--mono);font-size:13px}
     <details id="countBox" open>
       <summary style="cursor:pointer;font-weight:600">Product count (units to pull)</summary>
       <p class="status" id="photoHint" hidden style="margin-top:6px">Click an underlined product to see its photo. A product with no SKU shows a QR code to scan instead. Click anywhere else to close it. Hold ⌘ (Mac) or Ctrl while clicking to keep several open.</p>
+      <div class="opts" style="margin-top:8px">
+        <span style="color:var(--muted)">Order this list and the printed count page by:</span>
+        <label><input type="radio" name="countOrder" id="countByUnits" value="units" checked> most units first</label>
+        <label><input type="radio" name="countOrder" id="countByLoc" value="loc"> shelf location</label>
+      </div>
       <div class="tablewrap" style="margin-top:8px"><table id="countTable"><thead><tr><th class="num">Units</th><th>Product</th><th class="num" id="countCol3">Boxes</th></tr></thead><tbody></tbody></table></div>
     </details>
     <div class="tablewrap"><table id="table"><thead><tr>
@@ -168,7 +173,7 @@ td.user{font-family:var(--mono);font-size:13px}
     <p><b>The order</b> is 1-SKU boxes, then 2-SKU, and so on. Inside each, boxes with the same contents sit together, biggest pile first (or A to Z). Within a pile, customers A to Z.</p>
     <p><b>Local pickup</b> slips, marked LOCAL PICKUP in their header, have no label. When included they sit together at the end and count in the product count; untick the option to leave them out of the PDF, the count and the index.</p>
     <p><b>Shelf locations.</b> When slip rows print a SKU under the order number, the product count shows the shelf for that SKU, read from the Lark SKU table. Where there is no shelf to show it says why: “no SKU” (the slip printed none), “no shelf” (Lark has the SKU but its location is empty) or “not in Lark”. If no slip has a SKU, or Lark cannot be reached, the count shows how many boxes hold each product instead.</p>
-    <p><b>Photos.</b> A product whose SKU has a photo in the Lark SKU table is underlined in the product count. Click it to see the photo; click anywhere else to close it; hold ⌘ or Ctrl while clicking to keep several open. A product whose slip printed no SKU opens a QR code to scan instead, also when the count shows boxes. Each photo is copied once from Lark into this site's own storage and loaded as soon as the PDF is read, so a click shows it at once; SKUs and shelf locations are still read from Lark every time.</p>
+    <p><b>Photos.</b> A product whose SKU has a photo in the Lark SKU table is underlined in the product count. Click it to see the photo; click anywhere else to close it; hold ⌘ or Ctrl while clicking to keep several open. A product whose slip printed no SKU opens a QR code to scan instead, also when the count shows boxes. The count can be ordered by shelf location in place of most units first, on screen and on the printed count page: shelves in order (B-1-01, B-1-03, B-2-01 ...), then the products with no shelf to show. Each photo is copied once from Lark into this site's own storage and loaded as soon as the PDF is read, so a click shows it at once; SKUs and shelf locations are still read from Lark every time.</p>
     <p><b>An old count page</b> at the front of a PDF you already sorted is left out, and a fresh one is made.</p>
     <p>Every slip’s own item total is compared with the rows read from it. A box where they differ is flagged, never dropped.</p>
   </section>
@@ -428,7 +433,7 @@ td.user{font-family:var(--mono);font-size:13px}
       tbody.appendChild(tr);
     }
     // product count
-    const counts = productCounts(sorted);
+    const counts = orderCounts(productCounts(sorted));
     const ctb = $('countTable').querySelector('tbody'); ctb.innerHTML = '';
     const showLoc = loc.status === 'ok';
     $('countCol3').textContent = showLoc ? 'Location' : 'Boxes';
@@ -488,6 +493,28 @@ td.user{font-family:var(--mono);font-size:13px}
   const locOf = c => { const out = []; for (const k of c.skus || []) for (const l of (loc.map.get(skuKey(k)) || [])) if (!out.includes(l)) out.push(l); return out; };
   // Why a product has no shelf to show: the slip printed no SKU, Lark does not have that SKU, or Lark has it with no shelf.
   const whyNoLoc = c => !(c.skus || []).length ? 'no SKU' : (c.skus.some(k => loc.known.has(skuKey(k))) ? 'no shelf' : 'not in Lark');
+  // The count list in shelf order, for walking the shelves once: B-1-01, B-1-03, B-2-01 ... then the products with no
+  // shelf to show (no shelf, not in Lark, no SKU). A product on several shelves sits at its first one. Without shelf
+  // locations (Lark not read) the list keeps its usual order, most units first.
+  const shelfParts = l => String(l).toUpperCase().split(/[^A-Z0-9]+/).filter(Boolean).map(x => /^\d+$/.test(x) ? Number(x) : x);
+  function cmpShelf(a, b) {
+    const x = shelfParts(a), y = shelfParts(b);
+    for (let i = 0; i < Math.max(x.length, y.length); i++) {
+      if (x[i] === undefined) return -1; if (y[i] === undefined) return 1;
+      if (x[i] === y[i]) continue;
+      if (typeof x[i] === 'number' && typeof y[i] === 'number') return x[i] - y[i];
+      return String(x[i]) < String(y[i]) ? -1 : 1;
+    }
+    return 0;
+  }
+  const byLocation = () => $('countByLoc').checked && loc.status === 'ok';
+  function orderCounts(counts) {
+    if (!byLocation()) return counts;
+    const rank = { 'no shelf': 1, 'not in Lark': 2, 'no SKU': 3 };
+    const keyed = counts.map(c => { const l = locOf(c).slice().sort(cmpShelf); return { c, r: l.length ? 0 : (rank[whyNoLoc(c)] || 4), first: l[0] || '' }; });
+    keyed.sort((a, b) => a.r - b.r || (a.r === 0 ? cmpShelf(a.first, b.first) : 0) || b.c.units - a.c.units || a.c.product.localeCompare(b.c.product));
+    return keyed.map(k => k.c);
+  }
   async function larkCall(body) {               // one read-only question to chuku-lark (usually 2-3 s, now and then 20), given up after 30 seconds
     const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), 30000);
     try {
@@ -528,24 +555,29 @@ td.user{font-family:var(--mono);font-size:13px}
   };
   const qrFor = c => ((loc.status === 'ok' || !(c.skus || []).length) && !locOf(c).length && QR_CODES[whyNoLoc(c)]) || null;
   const canOpen = c => hasPhoto(c) || !!qrFor(c);
-  const PHOTO_TTL = 10 * 60 * 1000;             // ask again after 10 minutes, so a photo replaced in Lark shows up
-  const photoFresh = k => { const h = photoCache.get(skuKey(k)); return !!h && Date.now() - h.at < PHOTO_TTL; };
-  function askPhotos(skus) {                    // one question for several SKUs; each SKU gets its own remembered answer
+  const PHOTO_TTL = 10 * 60 * 1000;             // a new PDF drop asks again for answers older than this, so a photo replaced in Lark shows up
+  const PHOTO_KEEP = 6 * 3600 * 1000;           // a click uses the remembered answer for this long, with no wait on Lark
+  const photoFresh = (k, ttl) => { const h = photoCache.get(skuKey(k)); return !!h && Date.now() - h.at < ttl; };
+  function askPhotos(skus) {                    // one question for several SKUs; gives one promise per SKU and remembers each answer
     const p = larkCall({ action: 'photos', skus });
-    for (const k of skus) {
-      const key = skuKey(k), entry = { at: Date.now(), p: null };
+    return skus.map(k => {
+      const key = skuKey(k), entry = { at: Date.now(), p: null }, prev = photoCache.get(key);
+      const keepPrev = !!prev && Date.now() - prev.at < PHOTO_KEEP;   // an answer still good for clicks stays until the new one is in
       const forget = () => { if (photoCache.get(key) === entry) photoCache.delete(key); };
       entry.p = p.then(b => {
+        const list = ((b.photos || {})[k] || []).filter(x => x && x.url);
         if (b.lark || b.incomplete) forget();   // some photo was missing: show what came, but ask again next time
-        return ((b.photos || {})[k] || []).filter(x => x && x.url);
+        else photoCache.set(key, entry);
+        return list;
       });
       entry.p.catch(forget);                    // a failed try is not remembered, so the next click asks again
-      photoCache.set(key, entry);
-    }
+      if (!keepPrev) photoCache.set(key, entry);
+      return entry.p;
+    });
   }
   function photosFor(c) {
     const skus = []; for (const k of c.skus) if (loc.photo.has(skuKey(k)) && !skus.some(x => skuKey(x) === skuKey(k))) skus.push(k);
-    const need = skus.filter(k => !photoFresh(k));
+    const need = skus.filter(k => !photoFresh(k, PHOTO_KEEP));
     if (need.length) askPhotos(need);
     return Promise.all(skus.map(k => photoCache.get(skuKey(k)).p)).then(lists => {
       const out = []; for (const l of lists) for (const x of l) if (!out.some(o => o.url === x.url)) out.push(x); return out;
@@ -555,12 +587,11 @@ td.user{font-family:var(--mono);font-size:13px}
   // question), so a click shows the photo at once. The photos themselves come from the site's own storage.
   const preloaded = [];
   async function preloadPhotos(seq) {
-    const skus = []; for (const c of productCounts(state.shipments)) for (const k of c.skus) if (loc.photo.has(skuKey(k)) && !photoFresh(k) && !skus.some(x => skuKey(x) === skuKey(k))) skus.push(k);
+    const skus = []; for (const c of productCounts(state.shipments)) for (const k of c.skus) if (loc.photo.has(skuKey(k)) && !photoFresh(k, PHOTO_TTL) && !skus.some(x => skuKey(x) === skuKey(k))) skus.push(k);
     for (let i = 0; i < skus.length; i += 8) {
       if (seq !== dropSeq) return;              // a newer PDF was dropped
-      const part = skus.slice(i, i + 8).filter(k => !photoFresh(k)); if (!part.length) continue;
-      askPhotos(part);
-      const lists = await Promise.all(part.map(k => photoCache.get(skuKey(k)).p.catch(() => [])));
+      const part = skus.slice(i, i + 8).filter(k => !photoFresh(k, PHOTO_TTL)); if (!part.length) continue;
+      const lists = await Promise.all(askPhotos(part).map(q => q.catch(() => [])));
       for (const l of lists) for (const x of l) { const im = new Image(); im.decoding = 'async'; im.src = x.url; preloaded.push(im); }
       if (preloaded.length > 400) preloaded.splice(0, preloaded.length - 400);
     }
@@ -751,7 +782,7 @@ td.user{font-family:var(--mono);font-size:13px}
     const okChars = new Set(font.getCharacterSet());
     const safe = t => [...String(t)].map(ch => okChars.has(ch.codePointAt(0)) ? ch : ' ').join('').replace(/\s+/g, ' ').trim() || '?';
     const W = 288, H = 432, M = 16, size = 9, lh = 12;
-    const counts = productCounts(state.order);
+    const counts = orderCounts(productCounts(state.order));
     const total = counts.reduce((a, c) => a + c.units, 0);
     const wrap = (text, maxW) => {
       const words = text.split(' '), lines = []; let cur = '';
@@ -776,7 +807,7 @@ td.user{font-family:var(--mono);font-size:13px}
     const newPage = () => {
       page = out.addPage([W, H]); pageNo++; y = H - M;
       page.drawText('Product count', { x: M, y: y - 12, size: 13, font: bold });
-      page.drawText(`${safe(baseName())}  ·  ${state.order.length} boxes  ·  page ${pageNo}`, { x: M, y: y - 25, size: 7.5, font, color: rgb(.35, .35, .35) });
+      page.drawText(`${safe(baseName())}  ·  ${state.order.length} boxes  ·  page ${pageNo}${byLocation() ? '  ·  in shelf order' : ''}`, { x: M, y: y - 25, size: 7.5, font, color: rgb(.35, .35, .35) });
       y -= 40;
       page.drawText('UNITS', { x: M, y, size: 7, font: bold }); page.drawText('PRODUCT', { x: M + 40, y, size: 7, font: bold }); page.drawText(showLoc ? 'LOCATION' : 'BOXES', { x: colX, y, size: 7, font: bold });
       y -= 4; page.drawLine({ start: { x: M, y }, end: { x: W - M, y }, thickness: .6, color: rgb(.6, .6, .6) }); y -= lh;
@@ -841,6 +872,12 @@ td.user{font-family:var(--mono);font-size:13px}
   $('pileBig').addEventListener('change', () => state && render());
   $('pileAz').addEventListener('change', () => state && render());
   $('includePickup').addEventListener('change', () => state && render());
+  // the count order is remembered on this computer
+  try { if (localStorage.getItem('labelSorter.countOrder') === 'loc') $('countByLoc').checked = true; } catch (e) {}
+  for (const id of ['countByUnits', 'countByLoc']) $(id).addEventListener('change', () => {
+    try { localStorage.setItem('labelSorter.countOrder', $('countByLoc').checked ? 'loc' : 'units'); } catch (e) {}
+    if (state) render();
+  });
 
   // ---------- input ----------
   async function handleFile(file) {
