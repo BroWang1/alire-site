@@ -168,7 +168,7 @@ td.user{font-family:var(--mono);font-size:13px}
     <p><b>The order</b> is 1-SKU boxes, then 2-SKU, and so on. Inside each, boxes with the same contents sit together, biggest pile first (or A to Z). Within a pile, customers A to Z.</p>
     <p><b>Local pickup</b> slips, marked LOCAL PICKUP in their header, have no label. When included they sit together at the end and count in the product count; untick the option to leave them out of the PDF, the count and the index.</p>
     <p><b>Shelf locations.</b> When slip rows print a SKU under the order number, the product count shows the shelf for that SKU, read from the Lark SKU table. Where there is no shelf to show it says why: “no SKU” (the slip printed none), “no shelf” (Lark has the SKU but its location is empty) or “not in Lark”. If no slip has a SKU, or Lark cannot be reached, the count shows how many boxes hold each product instead.</p>
-    <p><b>Photos.</b> A product whose SKU has a photo in the Lark SKU table is underlined in the product count. Click it to see the photo; click anywhere else to close it; hold ⌘ or Ctrl while clicking to keep several open. A product whose slip printed no SKU opens a QR code to scan instead, also when the count shows boxes.</p>
+    <p><b>Photos.</b> A product whose SKU has a photo in the Lark SKU table is underlined in the product count. Click it to see the photo; click anywhere else to close it; hold ⌘ or Ctrl while clicking to keep several open. A product whose slip printed no SKU opens a QR code to scan instead, also when the count shows boxes. Each photo is copied once from Lark into this site's own storage and loaded as soon as the PDF is read, so a click shows it at once; SKUs and shelf locations are still read from Lark every time.</p>
     <p><b>An old count page</b> at the front of a PDF you already sorted is left out, and a fresh one is made.</p>
     <p>Every slip’s own item total is compared with the rows read from it. A box where they differ is flagged, never dropped.</p>
   </section>
@@ -511,14 +511,14 @@ td.user{font-family:var(--mono);font-size:13px}
     catch (e) { const note = String((e && e.message) || e); next = () => { loc = noLoc('error', note); }; }
     if (state !== forState) return;             // another PDF replaced this one; its own lookup decides
     next();
-    if (seq === dropSeq) render(); else showLocNote();   // a later drop is being read or could not be read: keep the answer, do not re-show results
+    if (seq === dropSeq) { render(); if (loc.status === 'ok') preloadPhotos(seq).catch(() => {}); } else showLocNote();   // a later drop is being read or could not be read: keep the answer, do not re-show results
   }
 
   // ---------- product photos (Lark, read through Chuku) ----------
   // A product whose SKU has a photo in Lark is a button in the count list. A click opens its photo in a row under it
   // and closes any other; a click anywhere else closes them all; a click with Cmd, Ctrl or Shift held keeps the others.
   const openPhotos = new Set();                 // product names whose photo row is open
-  const photoCache = new Map();                 // SKUs -> { at, p: promise of [{ name, url }] }
+  const photoCache = new Map();                 // SKU -> { at, p: promise of [{ name, url }] }
   const hasPhoto = c => (c.skus || []).some(k => loc.photo.has(skuKey(k)));
   // A QR code to scan, shown under a product that has no shelf to show, by the reason. "no SKU" is known from the slip
   // alone, so its code shows whatever the Lark lookup did; reasons that need Lark's answer wait for it.
@@ -528,23 +528,42 @@ td.user{font-family:var(--mono);font-size:13px}
   };
   const qrFor = c => ((loc.status === 'ok' || !(c.skus || []).length) && !locOf(c).length && QR_CODES[whyNoLoc(c)]) || null;
   const canOpen = c => hasPhoto(c) || !!qrFor(c);
-  const PHOTO_TTL = 12 * 3600 * 1000;           // Lark's links work for 24 hours; ask again after 12
-  const photoKey = c => c.skus.filter(k => loc.photo.has(skuKey(k))).map(skuKey).join('|');
+  const PHOTO_TTL = 10 * 60 * 1000;             // ask again after 10 minutes, so a photo replaced in Lark shows up
+  const photoFresh = k => { const h = photoCache.get(skuKey(k)); return !!h && Date.now() - h.at < PHOTO_TTL; };
+  function askPhotos(skus) {                    // one question for several SKUs; each SKU gets its own remembered answer
+    const p = larkCall({ action: 'photos', skus });
+    for (const k of skus) {
+      const key = skuKey(k), entry = { at: Date.now(), p: null };
+      const forget = () => { if (photoCache.get(key) === entry) photoCache.delete(key); };
+      entry.p = p.then(b => {
+        if (b.lark || b.incomplete) forget();   // some photo was missing: show what came, but ask again next time
+        return ((b.photos || {})[k] || []).filter(x => x && x.url);
+      });
+      entry.p.catch(forget);                    // a failed try is not remembered, so the next click asks again
+      photoCache.set(key, entry);
+    }
+  }
   function photosFor(c) {
-    const skus = c.skus.filter(k => loc.photo.has(skuKey(k))), key = photoKey(c);
-    const hit = photoCache.get(key);
-    if (hit && Date.now() - hit.at < PHOTO_TTL) return hit.p;
-    const entry = { at: Date.now(), p: null };
-    const forget = () => { if (photoCache.get(key) === entry) photoCache.delete(key); };
-    entry.p = larkCall({ action: 'photos', skus }).then(b => {
-      const out = [];
-      for (const k of skus) for (const x of ((b.photos || {})[k] || [])) if (x && x.url && !out.some(o => o.url === x.url)) out.push(x);
-      if (b.lark || b.incomplete) forget();     // some links were missing: show what came, but ask again next time
-      return out;
+    const skus = []; for (const k of c.skus) if (loc.photo.has(skuKey(k)) && !skus.some(x => skuKey(x) === skuKey(k))) skus.push(k);
+    const need = skus.filter(k => !photoFresh(k));
+    if (need.length) askPhotos(need);
+    return Promise.all(skus.map(k => photoCache.get(skuKey(k)).p)).then(lists => {
+      const out = []; for (const l of lists) for (const x of l) if (!out.some(o => o.url === x.url)) out.push(x); return out;
     });
-    entry.p.catch(forget);                      // a failed try is not remembered, so the next click asks again
-    photoCache.set(key, entry);
-    return entry.p;
+  }
+  // Right after the shelves are read, the photos of this PDF's products are fetched in the background (8 SKUs per
+  // question), so a click shows the photo at once. The photos themselves come from the site's own storage.
+  const preloaded = [];
+  async function preloadPhotos(seq) {
+    const skus = []; for (const c of productCounts(state.shipments)) for (const k of c.skus) if (loc.photo.has(skuKey(k)) && !photoFresh(k) && !skus.some(x => skuKey(x) === skuKey(k))) skus.push(k);
+    for (let i = 0; i < skus.length; i += 8) {
+      if (seq !== dropSeq) return;              // a newer PDF was dropped
+      const part = skus.slice(i, i + 8).filter(k => !photoFresh(k)); if (!part.length) continue;
+      askPhotos(part);
+      const lists = await Promise.all(part.map(k => photoCache.get(skuKey(k)).p.catch(() => [])));
+      for (const l of lists) for (const x of l) { const im = new Image(); im.decoding = 'async'; im.src = x.url; preloaded.push(im); }
+      if (preloaded.length > 400) preloaded.splice(0, preloaded.length - 400);
+    }
   }
   function closePhotos() {
     openPhotos.clear();
@@ -572,7 +591,7 @@ td.user{font-family:var(--mono);font-size:13px}
       if (list.length) note.remove(); else note.textContent = 'Lark did not return a photo for this product.';
       for (const ph of list) {
         const img = document.createElement('img'); img.alt = c.product; img.src = ph.url;
-        img.addEventListener('error', () => { photoCache.delete(photoKey(c)); img.replaceWith(document.createTextNode('This photo could not be shown' + (ph.name ? ' (' + ph.name + ')' : '') + '. Click the product again to retry. ')); });
+        img.addEventListener('error', () => { for (const k of c.skus) photoCache.delete(skuKey(k)); img.replaceWith(document.createTextNode('This photo could not be shown' + (ph.name ? ' (' + ph.name + ')' : '') + '. Click the product again to retry. ')); });
         box.insertBefore(img, fig);
       }
     }).catch(e => { if (row.isConnected) note.textContent = 'Could not load the photo: ' + ((e && e.message) || e); });

@@ -1,10 +1,11 @@
 // chuku-lark: reads from Lark (or Feishu) with the app credentials in LARK_APP_ID / LARK_APP_SECRET.
-// Read only. Never returns the credentials or the Lark token.
+// Read only on the Lark side. Never returns the credentials or the Lark token.
 // Body: { action: "probe" }                    is the hookup alive, and which files can the app see
 //       { action: "tables", base: "<Base link or app token>" }   tables, fields and row counts of one Base
 //       { action: "rows", base, table: "tbl...", fields?: [names], find?: [texts], limit?: n }   rows of one table as plain text
 //       { action: "locations", skus: ["TOY-DL-0048", ...] }   shelf locations of those SKUs, from the SKU table
-//       { action: "photos", skus: ["TOY-DL-0048"] }   product photos of those SKUs, as links that work for 24 hours
+//       { action: "photos", skus: ["TOY-DL-0048"] }   product photos of those SKUs. Each photo is copied once from Lark
+//                                                     into this project's own storage (bucket sku-photos) and served from there
 // Called with x-sync-key (value in chuku_settings) or by a signed-in allowed user.
 // "locations" and "photos" need no sign-in: the public label sorter shows shelves and product photos on its count
 // list. They answer only for the SKU codes they are given, with shelf codes and photo links (no names, stock or costs).
@@ -151,6 +152,83 @@ async function tmpLinks(images: SkuImage[]): Promise<{ links: Map<string, string
   return { links, err };
 }
 
+// ---- photo copies in this project's own storage ----
+// A Lark photo link has to be asked for and lasts 24 hours. So each photo is copied once into the public bucket below,
+// under its Lark file token, and the page loads it from there. A photo replaced in Lark has a new token, so it is
+// copied again by itself. Only real images are copied (checked by their first bytes), 10 MB at most.
+const BUCKET = "sku-photos";
+const MAX_PHOTO = 10 * 1024 * 1024;
+const MIME_EXT: Record<string, string> = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif" };
+const publicUrl = (name: string) => `${SUPABASE_URL}/storage/v1/object/public/${BUCKET}/${name}`;
+function sniff(b: Uint8Array): string | null {
+  if (b.length < 12) return null;
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return "image/jpeg";
+  if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return "image/png";
+  if (b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x38) return "image/gif";
+  if (b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 && b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) return "image/webp";
+  return null;
+}
+let stored: { names: Map<string, string>; until: number } | null = null;   // Lark file token -> name of its copy
+let bucketReady = false;
+async function storedPhotos(): Promise<Map<string, string>> {
+  if (stored && Date.now() < stored.until) return stored.names;
+  const sb = createClient(SUPABASE_URL, SERVICE_KEY);
+  if (!bucketReady) {
+    const got = await sb.storage.getBucket(BUCKET);
+    if (got.error) {
+      const made = await sb.storage.createBucket(BUCKET, { public: true, fileSizeLimit: MAX_PHOTO, allowedMimeTypes: Object.keys(MIME_EXT) });
+      if (made.error && !/exist/i.test(made.error.message)) throw new Error("photo storage: " + made.error.message);
+    }
+    bucketReady = true;
+  }
+  const names = new Map<string, string>();
+  for (let off = 0; off < 20000; off += 1000) {
+    const { data, error } = await sb.storage.from(BUCKET).list("", { limit: 1000, offset: off, sortBy: { column: "name", order: "asc" } });
+    if (error) throw new Error("photo storage: " + error.message);
+    for (const o of data ?? []) { const m = String(o.name).match(/^([A-Za-z0-9_-]+)\.(jpg|png|webp|gif)$/); if (m) names.set(m[1], o.name); }
+    if ((data ?? []).length < 1000) break;
+  }
+  stored = { names, until: Date.now() + 5 * 60 * 1000 };
+  return names;
+}
+// Copies one photo from its Lark link into the bucket. Returns the copy's name, null when the copy failed (tried again
+// next time), or "" for a file that is never copied (not an image, or too big); that one keeps using its Lark link.
+const neverCopy = new Set<string>();
+async function copyPhoto(im: SkuImage, link: string, names: Map<string, string>): Promise<string | null> {
+  if (!/^[A-Za-z0-9_-]{6,80}$/.test(im.token)) { neverCopy.add(im.token); return ""; }
+  const r = await fetch(link);
+  if (!r.ok) { await r.body?.cancel(); return null; }
+  if (Number(r.headers.get("content-length") ?? 0) > MAX_PHOTO) { await r.body?.cancel(); neverCopy.add(im.token); return ""; }
+  const bytes = new Uint8Array(await r.arrayBuffer());
+  const mime = bytes.length <= MAX_PHOTO ? sniff(bytes) : null; if (!mime) { neverCopy.add(im.token); return ""; }
+  const name = `${im.token}.${MIME_EXT[mime]}`;
+  const { error } = await createClient(SUPABASE_URL, SERVICE_KEY).storage.from(BUCKET).upload(name, bytes, { contentType: mime, cacheControl: "31536000", upsert: true });
+  if (error) return null;
+  names.set(im.token, name);
+  return name;
+}
+// The address of each photo: its copy in the bucket when there is one (made now if missing), otherwise the Lark link.
+async function photoUrls(images: SkuImage[]): Promise<{ urls: Map<string, string>; err: any; storage: string | null; copied: number }> {
+  const uniq: SkuImage[] = []; for (const im of images) if (!uniq.some((u) => u.token === im.token)) uniq.push(im);
+  const urls = new Map<string, string>(); let names = new Map<string, string>(); let storage: string | null = null; let copied = 0;
+  try { names = await storedPhotos(); } catch (e) { storage = String((e as any)?.message ?? e); }
+  const missing = uniq.filter((im) => !names.has(im.token));
+  const { links, err } = missing.length ? await tmpLinks(missing) : { links: new Map<string, string>(), err: null };
+  if (!storage) {
+    const todo = missing.filter((im) => links.has(im.token) && !neverCopy.has(im.token)); let next = 0;
+    const worker = async () => {
+      while (next < todo.length) {
+        const im = todo[next++];
+        try { const made = await copyPhoto(im, links.get(im.token)!, names); if (made) copied++; else if (made === null) storage = storage ?? "a photo could not be copied: " + im.name; }
+        catch (e) { storage = storage ?? String((e as any)?.message ?? e); }
+      }
+    };
+    await Promise.all([worker(), worker(), worker(), worker()]);
+  }
+  for (const im of uniq) { const n = names.get(im.token); if (n) urls.set(im.token, publicUrl(n)); else if (links.has(im.token)) urls.set(im.token, links.get(im.token)!); }
+  return { urls, err, storage, copied };
+}
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
   if (req.method !== "POST") return json(405, { error: "POST only" });
@@ -165,10 +243,11 @@ Deno.serve(async (req) => {
         return json(200, { ok: true, asked: asked.length, known, locations, with_photo });
       }
       const want = asked.map((sku) => ({ sku, images: (map.get(skuKey(sku))?.images ?? []).slice(0, 4) }));
-      const { links, err } = await tmpLinks(want.flatMap((w) => w.images));
+      const { urls, err, storage, copied } = await photoUrls(want.flatMap((w) => w.images));
       const photos: Record<string, { name: string; url: string }[]> = {};
-      for (const w of want) photos[w.sku] = w.images.filter((im) => links.has(im.token)).map((im) => ({ name: im.name, url: links.get(im.token)! }));
-      return json(200, { ok: !err || links.size > 0, asked: asked.length, photos, incomplete: !!err, lark: err });   // incomplete: some photo could not be linked; the page asks again next time
+      for (const w of want) photos[w.sku] = w.images.filter((im) => urls.has(im.token)).map((im) => ({ name: im.name, url: urls.get(im.token)! }));
+      // incomplete: some photo could not be linked or copied; the page shows what came and asks again next time
+      return json(200, { ok: !err || urls.size > 0, asked: asked.length, photos, incomplete: !!err || !!storage, copied, lark: err, storage });
     } catch (err) {
       return json(200, { ok: false, error: String((err as any)?.message ?? err) });
     }
