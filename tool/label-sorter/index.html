@@ -172,8 +172,8 @@ td.user{font-family:var(--mono);font-size:13px}
     <p><b>The products</b> are read from the slip rows, with the lot number such as “#12” removed. A box with two of the same product counts as one SKU.</p>
     <p><b>The order</b> is 1-SKU boxes, then 2-SKU, and so on. Inside each, boxes with the same contents sit together, biggest pile first (or A to Z). Within a pile, customers A to Z.</p>
     <p><b>Local pickup</b> slips, marked LOCAL PICKUP in their header, have no label. When included they sit together at the end and count in the product count; untick the option to leave them out of the PDF, the count and the index.</p>
-    <p><b>Shelf locations.</b> When slip rows print a SKU under the order number, the product count shows the shelf for that SKU, read from the Lark SKU table. Where there is no shelf to show it says why: “no SKU” (the slip printed none), “no shelf” (Lark has the SKU but its location is empty) or “not in Lark”. If no slip has a SKU, or Lark cannot be reached, the count shows how many boxes hold each product instead.</p>
-    <p><b>Photos.</b> A product whose SKU has a photo in the Lark SKU table is underlined in the product count. Click it to see the photo; click anywhere else to close it; hold ⌘ or Ctrl while clicking to keep several open. A product whose slip printed no SKU opens a QR code to scan instead, also when the count shows boxes. The count can be ordered by shelf location in place of most units first, on screen and on the printed count page: shelves in order (B-1-01, B-1-03, B-2-01 ...), then the products with no shelf to show. Each photo is copied once from Lark into this site's own storage and loaded as soon as the PDF is read, so a click shows it at once; SKUs and shelf locations are still read from Lark every time.</p>
+    <p><b>Shelf locations.</b> When slip rows print a SKU under the order number, the product count shows the bin location for that SKU, read from the 4Seller inventory (the bins that hold stock; the list is re-read from 4Seller every 2 minutes at most). Where there is no shelf to show it says why: “no SKU” (the slip printed none), “no shelf” (4Seller has the SKU but no bin, or only its “Default” location) or “not in 4Seller”. If no slip has a SKU, or 4Seller cannot be read, the count shows how many boxes hold each product instead.</p>
+    <p><b>Photos.</b> A product whose SKU has a photo in the Lark SKU table is underlined in the product count. Click it to see the photo; click anywhere else to close it; hold ⌘ or Ctrl while clicking to keep several open. A product whose slip printed no SKU opens a QR code to scan instead, also when the count shows boxes. The count can be ordered by shelf location in place of most units first, on screen and on the printed count page: shelves in order (B-1-01, B-1-03, B-2-01 ...), then the products with no shelf to show. Each photo is copied once from Lark into this site's own storage and loaded as soon as the PDF is read, so a click shows it at once. Photos still come from the Lark SKU table; shelf locations come from 4Seller.</p>
     <p><b>An old count page</b> at the front of a PDF you already sorted is left out, and a fresh one is made.</p>
     <p>Every slip’s own item total is compared with the rows read from it. A box where they differ is flagged, never dropped.</p>
   </section>
@@ -475,27 +475,28 @@ td.user{font-family:var(--mono);font-size:13px}
     return [...m.values()].sort((a, b) => b.units - a.units || a.product.localeCompare(b.product));
   }
 
-  // ---------- shelf locations (Lark, read through Chuku) ----------
-  // Slips print "SKU TOY-XX-0000" under the order number. The count page shows the shelf of each SKU, read from the
-  // Lark SKU table through the chuku-lark function (read only, shelf codes only, no sign-in needed).
-  // If no slip has a SKU, or Lark cannot be read, the count page keeps its Boxes column and says why.
+  // ---------- shelf locations (4Seller, read through Chuku) ----------
+  // Slips print "SKU TOY-XX-0000" under the order number. The count page shows the bin of each SKU, read from the
+  // 4Seller inventory through the chuku-4seller function (read only, bin codes only, no sign-in needed).
+  // If no slip has a SKU, or 4Seller cannot be read, the count page keeps its Boxes column and says why.
+  // Which products have a photo is still asked from the Lark SKU table (chuku-lark), apart from the shelves.
   const skuKey = v => String(v || '').toUpperCase().replace(/[^A-Z0-9]/g, '');   // TOY-BK0141-A and TOY-BK-0141-A are the same SKU
   const noLoc = (status, note) => ({ status, map: new Map(), known: new Set(), photo: new Set(), note: note || '' });
   let loc = noLoc('off');                       // off | loading | ok | error
   let locPromise = Promise.resolve();
   let replaced = () => {}, replacedP = new Promise(() => {});   // replacedP resolves when a newer PDF takes this one's place
   let dropSeq = 0;                              // goes up with every PDF dropped; an answer for an older drop is ignored
-  function setLocations(locations, known, withPhoto) {   // locations: { sku: [shelf, ...] }, known: skus that exist in Lark
+  function setLocations(locations, known, withPhoto) {   // locations: { sku: [shelf, ...] }, known: skus that exist in 4Seller
     const map = new Map();
     for (const [k, list] of Object.entries(locations || {})) { const v = (Array.isArray(list) ? list : [list]).map(x => String(x).trim()).filter(Boolean); if (v.length) map.set(skuKey(k), v); }
     loc = { status: 'ok', map, known: new Set([...(known || []), ...Object.keys(locations || {})].map(skuKey)), photo: new Set((withPhoto || []).map(skuKey)), note: '' };
   }
   const locOf = c => { const out = []; for (const k of c.skus || []) for (const l of (loc.map.get(skuKey(k)) || [])) if (!out.includes(l)) out.push(l); return out; };
-  // Why a product has no shelf to show: the slip printed no SKU, Lark does not have that SKU, or Lark has it with no shelf.
-  const whyNoLoc = c => !(c.skus || []).length ? 'no SKU' : (c.skus.some(k => loc.known.has(skuKey(k))) ? 'no shelf' : 'not in Lark');
+  // Why a product has no shelf to show: the slip printed no SKU, 4Seller does not have that SKU, or has it with no bin.
+  const whyNoLoc = c => !(c.skus || []).length ? 'no SKU' : (c.skus.some(k => loc.known.has(skuKey(k))) ? 'no shelf' : 'not in 4Seller');
   // The count list in shelf order, for walking the shelves once: B-1-01, B-1-03, B-2-01 ... then the products with no
-  // shelf to show (no shelf, not in Lark, no SKU). A product on several shelves sits at its first one. Without shelf
-  // locations (Lark not read) the list keeps its usual order, most units first.
+  // shelf to show (no shelf, not in 4Seller, no SKU). A product on several shelves sits at its first one. Without shelf
+  // locations (4Seller not read) the list keeps its usual order, most units first.
   const shelfParts = l => String(l).toUpperCase().split(/[^A-Z0-9]+/).filter(Boolean).map(x => /^\d+$/.test(x) ? Number(x) : x);
   function cmpShelf(a, b) {
     const x = shelfParts(a), y = shelfParts(b);
@@ -510,15 +511,17 @@ td.user{font-family:var(--mono);font-size:13px}
   const byLocation = () => $('countByLoc').checked && loc.status === 'ok';
   function orderCounts(counts) {
     if (!byLocation()) return counts;
-    const rank = { 'no shelf': 1, 'not in Lark': 2, 'no SKU': 3 };
+    const rank = { 'no shelf': 1, 'not in 4Seller': 2, 'no SKU': 3 };
     const keyed = counts.map(c => { const l = locOf(c).slice().sort(cmpShelf); return { c, r: l.length ? 0 : (rank[whyNoLoc(c)] || 4), first: l[0] || '' }; });
     keyed.sort((a, b) => a.r - b.r || (a.r === 0 ? cmpShelf(a.first, b.first) : 0) || b.c.units - a.c.units || a.c.product.localeCompare(b.c.product));
     return keyed.map(k => k.c);
   }
-  async function larkCall(body) {               // one read-only question to chuku-lark (usually 2-3 s, now and then 20), given up after 30 seconds
+  // One read-only question to a Chuku function, given up after 30 seconds. chuku-lark usually takes 2-3 s, now and then 20.
+  const larkCall = body => chukuAsk('chuku-lark', body);
+  async function chukuAsk(fn, body) {
     const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), 30000);
     try {
-      const r = await fetch(CHUKU_URL.replace(/\/$/, '') + '/functions/v1/chuku-lark', {
+      const r = await fetch(CHUKU_URL.replace(/\/$/, '') + '/functions/v1/' + fn, {
         method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + CHUKU_KEY, apikey: CHUKU_KEY },
         body: JSON.stringify(body), signal: ctl.signal,
       });
@@ -533,12 +536,23 @@ td.user{font-family:var(--mono);font-size:13px}
     const skus = [...new Set(state.shipments.flatMap(s => s.items.map(it => it.sku).filter(Boolean)))];
     if (!CHUKU_URL || !CHUKU_KEY || !skus.length) { loc = noLoc('off'); render(); return; }
     loc = noLoc('loading'); showLocNote();
+    // Which of these SKUs have a photo, from Lark. Asked at the same time; with no answer there are just no photos.
+    const photoP = larkCall({ action: 'locations', skus }).then(b => b.with_photo || [], () => []);
     let next;
-    try { const b = await larkCall({ action: 'locations', skus }); next = () => setLocations(b.locations, b.known, b.with_photo); }
+    try { const b = await chukuAsk('chuku-4seller', { action: 'locations', skus }); next = () => { setLocations(b.locations, b.known, []); loc.asOf = Date.parse(b.as_of) || 0; }; }
     catch (e) { const note = String((e && e.message) || e); next = () => { loc = noLoc('error', note); }; }
     if (state !== forState) return;             // another PDF replaced this one; its own lookup decides
     next();
-    if (seq === dropSeq) { render(); if (loc.status === 'ok') preloadPhotos(seq).catch(() => {}); } else showLocNote();   // a later drop is being read or could not be read: keep the answer, do not re-show results
+    if (seq === dropSeq) render(); else showLocNote();   // a later drop is being read or could not be read: keep the answer, do not re-show results
+    const mine = loc;
+    photoP.then(withPhoto => {                  // the photo list usually comes a moment after the shelves; photos show even when the shelves could not be read
+      if (state !== forState || loc !== mine || !withPhoto.length) return;
+      loc.photo = new Set(withPhoto.map(skuKey));
+      if (seq !== dropSeq) return;
+      const said = status.textContent;          // keep what the page was saying ("Download started", ...)
+      render(); status.textContent = said;
+      preloadPhotos(seq).catch(() => {});
+    });
   }
 
   // ---------- product photos (Lark, read through Chuku) ----------
@@ -548,7 +562,7 @@ td.user{font-family:var(--mono);font-size:13px}
   const photoCache = new Map();                 // SKU -> { at, p: promise of [{ name, url }] }
   const hasPhoto = c => (c.skus || []).some(k => loc.photo.has(skuKey(k)));
   // A QR code to scan, shown under a product that has no shelf to show, by the reason. "no SKU" is known from the slip
-  // alone, so its code shows whatever the Lark lookup did; reasons that need Lark's answer wait for it.
+  // alone, so its code shows whatever the shelf lookup did; reasons that need 4Seller's answer wait for it.
   const QR_CODES = {
     'no SKU': { img: 'qr-no-sku.png', text: 'No SKU on the packing slip. Scan to add this product to the Lark SKU table, or ',
                 link: 'https://tsg0jd8vmu0x.sg.larksuite.com/share/base/form/shrlgB64UpEfnKTMSaleloUa7mc', linkText: 'open the form' },
@@ -642,15 +656,17 @@ td.user{font-family:var(--mono);font-size:13px}
   document.addEventListener('click', e => { if (openPhotos.size && !e.target.closest('#countTable .pname, #countTable tr.photoRow')) closePhotos(); });
   function showLocNote() {
     const el = $('locNote'); if (!el) return;
-    if (loc.status === 'loading') el.textContent = 'Reading shelf locations from Lark…';
+    if (loc.status === 'loading') el.textContent = 'Reading shelf locations from 4Seller…';
     else if (loc.status === 'error') el.textContent = 'Could not read shelf locations (' + loc.note + '). The count page shows boxes instead. Drop the PDF again to retry.';
     else if (loc.status === 'ok' && state) {
       const skus = new Map(); for (const s of state.order || state.shipments) for (const it of s.items) if (it.sku) skus.set(skuKey(it.sku), it.sku);
       const all = [...skus.keys()], found = all.filter(k => loc.map.has(k));
       const noShelf = all.filter(k => loc.known.has(k) && !loc.map.has(k)).map(k => skus.get(k));
       const unknown = all.filter(k => !loc.known.has(k)).map(k => skus.get(k));
-      el.textContent = `Shelf locations: ${found.length} of ${all.length} SKUs on these slips have a shelf in Lark.` +
-        (noShelf.length ? ` No shelf entered yet: ${noShelf.join(', ')}.` : '') + (unknown.length ? ` Not in Lark: ${unknown.join(', ')}.` : '');
+      // A list older than 10 minutes means 4Seller could not be read just now and the last good list is shown.
+      const old = loc.asOf && Date.now() - loc.asOf > 10 * 60 * 1000 ? ` 4Seller could not be read just now; this is the list from ${new Date(loc.asOf).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}.` : '';
+      el.textContent = `Shelf locations: ${found.length} of ${all.length} SKUs on these slips have a bin in 4Seller.` + old +
+        (noShelf.length ? ` No bin entered yet: ${noShelf.join(', ')}.` : '') + (unknown.length ? ` Not in 4Seller: ${unknown.join(', ')}.` : '');
     } else el.textContent = '';
   }
   window.labelSorterSetLocations = (locations, known, withPhoto) => { setLocations(locations, known, withPhoto); if (state) render(); };   // for testing
@@ -795,7 +811,7 @@ td.user{font-family:var(--mono);font-size:13px}
       for (const w of words) { const t = cur ? cur + ' ' + w : w; if (font.widthOfTextAtSize(t, size) <= maxW) cur = t; else { if (cur) lines.push(cur); cur = w; } }
       if (cur) lines.push(cur); return lines;
     };
-    // Right column: the shelf of each product when locations were read from Lark, otherwise the box count.
+    // Right column: the shelf of each product when locations were read from 4Seller, otherwise the box count.
     const showLoc = loc.status === 'ok';
     const packLoc = (list, maxW) => {            // "D-1-01, D-2-01," then the next line, as many per line as fit
       if (!list.length) return [];
@@ -806,7 +822,7 @@ td.user{font-family:var(--mono);font-size:13px}
     let colW = 28;
     if (showLoc) {
       const widest = Math.max(0, ...counts.flatMap(c => packLoc(locOf(c), 66)).map(t => bold.widthOfTextAtSize(t, size)));
-      colW = Math.min(100, Math.max(42, Math.ceil(widest)));   // 42 fits the header and "not in Lark"
+      colW = Math.min(100, Math.max(48, Math.ceil(widest)));   // 48 fits the header and "not in 4Seller"
     }
     const colX = W - M - colW, prodW = W - M * 2 - 40 - colW - 6;
     let page = null, y = 0, pageNo = 0;
@@ -824,7 +840,7 @@ td.user{font-family:var(--mono);font-size:13px}
     for (const c of counts) {
       const lines = wrap(safe(c.product), prodW);
       const right = showLoc ? packLoc(locOf(c), colW) : [String(c.boxes)];
-      const why = showLoc && !right.length ? whyNoLoc(c) : '';   // "no SKU", "no shelf" or "not in Lark", in grey
+      const why = showLoc && !right.length ? whyNoLoc(c) : '';   // "no SKU", "no shelf" or "not in 4Seller", in grey
       const rowsN = Math.max(lines.length, right.length, 1);
       if (y - rowsN * lh < M + 14) newPage();
       page.drawText(String(c.units), { x: M + 2, y, size: 11, font: bold });
