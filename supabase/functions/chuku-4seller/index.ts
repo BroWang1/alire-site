@@ -334,12 +334,25 @@ async function binsNow(): Promise<Bins> {
   return out;
 }
 
+// The request text, or null when it is longer than any real question (the rest is read and thrown away:
+// answering before the whole request has arrived leaves the caller hanging).
+async function readBody(req: Request, max = 100_000): Promise<string | null> {
+  const reader = req.body?.getReader(); if (!reader) return "";
+  const dec = new TextDecoder(); let text = "", n = 0;
+  for (;;) {
+    const { done, value } = await reader.read(); if (done) break;
+    n += value.length; if (n <= max) text += dec.decode(value, { stream: true });
+  }
+  return n > max ? null : text + dec.decode();
+}
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
   if (req.method !== "POST") return json(405, { error: "POST only" });
-  if (Number(req.headers.get("content-length") ?? 0) > 100_000) return json(413, { error: "too large" });
+  const text = await readBody(req);
+  if (text === null) return json(413, { error: "too large" });
   let body: Record<string, unknown>;
-  try { const text = await req.text(); if (text.length > 100_000) return json(413, { error: "too large" }); body = JSON.parse(text); } catch { return json(400, { error: "bad json" }); }
+  try { body = JSON.parse(text); } catch { return json(400, { error: "bad json" }); }
   if (!body || typeof body !== "object") return json(400, { error: "bad json" });
   const action = String(body.action ?? "");
 
