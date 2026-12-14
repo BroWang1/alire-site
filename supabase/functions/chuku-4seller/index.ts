@@ -3,7 +3,11 @@
 // READ ONLY: the only 4Seller tools this code can ever call are the ones in READ_TOOLS. The same sign-in could
 // also change stock (adjust_inventory) and make listing drafts; this file never names those tools.
 // The sign-in (client secret, refresh token, access token) is kept in Supabase Vault and is never returned or logged.
-// Called from /tool/chuku/keys with the signed-in user's JWT, allowed users only.
+// Called from /tool/chuku/keys with the signed-in user's JWT, allowed users only. One action is public:
+//       { action: "locations", skus: ["TOY-NV-0137", ...] }   bin locations of those SKU codes, for the public label sorter.
+//         It answers from a copy of the bin list kept in this project (table fourseller_bins) and re-reads 4Seller
+//         at most once every 2 minutes, whoever asks. It gives bin codes only (no names, stock or cost), and what the
+//         caller sends is only compared with that copy: it never reaches 4Seller.
 // Body: { action: "status" }                    is Chuku connected
 //       { action: "start" }                     begin a sign-in; answers the 4Seller address to send the browser to
 //       { action: "finish", code, state }       4Seller sent the browser back with a one-time code; trade it for the sign-in
@@ -241,11 +245,108 @@ const row = (r: any) => ({
 const records = (d: any): any[] => Array.isArray(d?.records) ? d.records : Array.isArray(d?.result?.records) ? d.result.records : Array.isArray(d?.data?.records) ? d.data.records : [];
 const totalOf = (d: any): number | null => { const t = d?.total ?? d?.result?.total ?? d?.data?.total; return Number.isFinite(Number(t)) ? Number(t) : null; };
 
+// ---------- the bin list (public lookup) ----------
+const FRESH_MS = 2 * 60_000;            // 4Seller is read at most this often for the public lookup
+const STALE_MS = 6 * 3600_000;          // when 4Seller cannot be read, a copy older than this is not shown
+const skuKey = (v: unknown) => String(v ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");   // TOY-BK0141-A and TOY-BK-0141-A are the same SKU
+const noBin = (name: string) => !name || /^default\b/i.test(name);   // 4Seller's built-in "Default" location is not a bin
+type BinRow = { sku: string; bins: string[] };
+type Bins = { at: number; map: Map<string, string[]> };
+let mem: { read: number; bins: Bins } | null = null;                  // this instance's own short memory of the copy
+
+// One entry per SKU: the bins that hold stock; when none holds stock, every bin the SKU has.
+function shape(recs: any[]): BinRow[] {
+  const by = new Map<string, { sku: string; all: string[]; stocked: string[] }>();
+  for (const r of recs) {
+    const sku = String(r?.sku ?? "").trim(), k = skuKey(sku); if (!k) continue;
+    const e = by.get(k) ?? { sku, all: [], stocked: [] }; by.set(k, e);
+    const bin = String(r?.locationName ?? "").trim(); if (noBin(bin)) continue;
+    if (!e.all.includes(bin)) e.all.push(bin);
+    if (Number(r?.onHandQty) > 0 && !e.stocked.includes(bin)) e.stocked.push(bin);
+  }
+  return [...by.values()].map((e) => ({ sku: e.sku, bins: e.stocked.length ? e.stocked : e.all }));
+}
+// The whole inventory, page by page. Throws rather than hand back a part of it: a short answer saved as the
+// full list would show products as "not in 4Seller".
+async function pullAll(): Promise<{ rows: BinRow[]; total: number }> {
+  const call = await openMcp(), seen = new Set<string>(), recs: any[] = [], stopAt = Date.now() + 60_000;
+  let total: number | null = null, lastFull = true;
+  for (let page = 1; ; page++) {
+    if (page > 200 || Date.now() > stopAt) throw new Fail(502, "the 4Seller inventory took too long to read");
+    const d = await call("list_inventory", { pageCurrent: page, pageSize: 100 });
+    const got = records(d); total = totalOf(d) ?? total; lastFull = got.length >= 100; let added = 0;
+    for (const r of got) { const id = `${r?.skuId}|${r?.warehouseId}|${r?.locationId}`; if (seen.has(id)) continue; seen.add(id); recs.push(r); added++; }
+    if (!got.length || !added || (total !== null ? page * 100 >= total : !lastFull)) break;
+  }
+  // Complete only when 4Seller's own count is reached (or, with no count given, when the last page was a short one).
+  if (total !== null ? recs.length < total : (lastFull || !recs.length)) throw new Fail(502, `4Seller gave ${recs.length} of ${total ?? "an unknown number of"} inventory rows`);
+  return { rows: shape(recs), total: recs.length };
+}
+async function readCopy(): Promise<{ rows: BinRow[]; pulled_at: string | null }> {
+  const { data, error } = await admin.from("fourseller_bins").select("rows, pulled_at").eq("id", 1).maybeSingle();
+  if (error || !data) throw new Fail(500, "the bin list table is not set up" + (error ? ": " + error.message : ""));
+  return { rows: Array.isArray(data.rows) ? data.rows as BinRow[] : [], pulled_at: data.pulled_at };
+}
+const setCopy = (patch: Record<string, unknown>) => admin.from("fourseller_bins").update(patch).eq("id", 1).then(() => {}, () => {});
+async function bins(): Promise<Bins> {
+  if (mem && Date.now() - mem.read < 20_000) return mem.bins;
+  let copy = await readCopy();
+  const age = () => copy.pulled_at ? Date.now() - new Date(copy.pulled_at).getTime() : Infinity;
+  if (age() > FRESH_MS) {
+    const { data: mine, error } = await admin.rpc("fourseller_claim_pull");
+    if (error) throw new Fail(500, "could not start reading 4Seller: " + error.message);
+    if (mine) {
+      copy = await readCopy();                    // someone may have finished a read between the look and the claim
+      if (age() <= FRESH_MS) await setCopy({ pulling_until: null });
+      else {
+        try {
+          const p = await pullAll(), now = new Date().toISOString();
+          if ((await conn()).status !== "connected") throw new Fail(409, "4Seller is not connected", "not_connected");   // disconnected meanwhile: keep nothing
+          const { error: saveError } = await admin.from("fourseller_bins").update({ rows: p.rows, total: p.total, pulled_at: now, pulling_until: null, last_error: null }).eq("id", 1);
+          if (saveError) throw new Fail(500, "could not save the bin list: " + saveError.message);
+          copy = { rows: p.rows, pulled_at: now };
+          await setConn({ last_ok_at: now }).catch(() => {});
+        } catch (e) {
+          // The claim is kept for 2 more minutes, so a 4Seller that fails is not asked again on every request.
+          await setCopy({ pulling_until: new Date(Date.now() + FRESH_MS).toISOString(), last_error: String((e as any)?.message ?? e).slice(0, 300) });
+          if (age() > STALE_MS) throw e;          // nothing recent enough to show instead
+        }
+      }
+    } else if (age() > STALE_MS) {                // nothing to show and someone else is reading 4Seller (or it just failed): wait a little
+      for (let i = 0; i < 8 && age() > STALE_MS; i++) { await sleep(1500); copy = await readCopy(); }
+      if (age() > STALE_MS) throw new Fail(503, "4Seller is being read, try again in a moment", "busy");
+    }
+  }
+  const map = new Map<string, string[]>();
+  for (const r of copy.rows) { const k = skuKey(r?.sku); if (k) map.set(k, Array.isArray(r.bins) ? r.bins.map(String) : []); }
+  const out = { at: new Date(copy.pulled_at!).getTime(), map };
+  mem = { read: Date.now(), bins: out };
+  return out;
+}
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
   if (req.method !== "POST") return json(405, { error: "POST only" });
+  if (Number(req.headers.get("content-length") ?? 0) > 100_000) return json(413, { error: "too large" });
+  let body: Record<string, unknown>;
+  try { const text = await req.text(); if (text.length > 100_000) return json(413, { error: "too large" }); body = JSON.parse(text); } catch { return json(400, { error: "bad json" }); }
+  if (!body || typeof body !== "object") return json(400, { error: "bad json" });
+  const action = String(body.action ?? "");
 
-  // Who is calling? Must be a signed-in user on the allowed list.
+  // Public: bin codes for the SKU codes given. Says nothing else, and never why a read failed.
+  if (action === "locations") {
+    try {
+      const asked = (Array.isArray(body.skus) ? body.skus.slice(0, 500) : []).filter((x) => typeof x === "string" || typeof x === "number").map((x) => String(x).slice(0, 60)).filter(Boolean);
+      const b = await bins();
+      const locations: Record<string, string[]> = {}, known: string[] = [];
+      for (const sku of asked) { const hit = b.map.get(skuKey(sku)); if (!hit) continue; known.push(sku); if (hit.length) locations[sku] = hit; }
+      return json(200, { ok: true, asked: asked.length, known, locations, as_of: new Date(b.at).toISOString() });
+    } catch (e) {
+      return json(200, { ok: false, error: e instanceof Fail && e.code === "not_connected" ? "4Seller is not connected" : e instanceof Fail && e.code === "busy" ? "4Seller is being read, try again in a moment" : "4Seller could not be read" });
+    }
+  }
+
+  // Everything else: who is calling? Must be a signed-in user on the allowed list.
   const auth = req.headers.get("Authorization") ?? "";
   const asUser = createClient(SUPABASE_URL, ANON_KEY, { global: { headers: { Authorization: auth } } });
   const { data: userData, error: userErr } = await asUser.auth.getUser();
@@ -256,10 +357,6 @@ Deno.serve(async (req) => {
 
   const log = (kind: string, detail: Record<string, unknown>) =>
     admin.from("events").insert({ kind, shop: null, email, detail, agent: req.headers.get("user-agent")?.slice(0, 200) ?? null }).then(() => {}, () => {});
-
-  let body: Record<string, unknown>;
-  try { body = await req.json(); } catch { return json(400, { error: "bad json" }); }
-  const action = String(body.action ?? "");
 
   try {
     if (action === "status") {
@@ -325,6 +422,7 @@ Deno.serve(async (req) => {
     if (action === "disconnect") {
       await setConn({ status: "not_connected", access_expires_at: null, refreshing_until: null, last_error: null });
       await dropSecret("access_token"); await dropSecret("refresh_token");
+      await setCopy({ rows: [], total: null, pulled_at: null, pulling_until: null, last_error: null }); mem = null;   // the label sorter stops showing bins
       await log("fourseller_disconnected", {});
       return json(200, { ok: true });
     }

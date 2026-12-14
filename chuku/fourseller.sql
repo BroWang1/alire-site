@@ -92,3 +92,28 @@ grant execute on function fourseller_secret_drop(text)      to service_role;
 grant execute on function fourseller_claim_refresh()        to service_role;
 grant execute on function fourseller_client_set(text, text) to service_role;
 grant execute on function fourseller_client_reset()         to service_role;
+
+-- ---------- the bin list for the public label sorter ----------
+-- A copy of "which SKU is in which bin" (nothing else: no names, stock or cost). The public label sorter is
+-- answered from this copy, so however often that page is asked, 4Seller is read at most once every 2 minutes.
+create table if not exists fourseller_bins (
+  id            int primary key default 1 check (id = 1),
+  rows          jsonb not null default '[]',     -- [{ "sku": "TOY-NV-0137", "bins": ["B-1-02"] }]
+  total         int,
+  pulled_at     timestamptz,
+  pulling_until timestamptz,                     -- one pull at a time
+  last_error    text
+);
+insert into fourseller_bins (id) values (1) on conflict (id) do nothing;
+alter table fourseller_bins enable row level security;
+revoke all on fourseller_bins from anon, authenticated;
+
+create or replace function fourseller_claim_pull()
+returns boolean language plpgsql security definer set search_path = public as $$
+begin
+  update fourseller_bins set pulling_until = now() + interval '2 minutes'
+    where id = 1 and (pulling_until is null or pulling_until < now());
+  return found;
+end $$;
+revoke all on function fourseller_claim_pull() from public, anon, authenticated;
+grant execute on function fourseller_claim_pull() to service_role;
