@@ -566,8 +566,14 @@ td.user{font-family:var(--mono);font-size:13px}
       const forget = () => { if (photoCache.get(key) === entry) photoCache.delete(key); };
       entry.p = p.then(b => {
         const list = ((b.photos || {})[k] || []).filter(x => x && x.url);
-        if (b.lark || b.incomplete) forget();   // some photo was missing: show what came, but ask again next time
-        else photoCache.set(key, entry);
+        const bad = b.lark || b.incomplete, urls = l => l.map(x => x.url).join('\n');
+        if (!bad && list.length) photoCache.set(key, entry);
+        else if (!bad) { if (photoCache.get(key) === entry || photoCache.get(key) === prev) photoCache.delete(key); }   // no photo came: not remembered, the next click asks again
+        else {                                  // some photo was missing: show what came, but ask again next time
+          forget();
+          // a kept older answer stays only while it still shows the same photos as this newer, partial one
+          if (list.length && keepPrev && photoCache.get(key) === prev) prev.p.then(old => { if (photoCache.get(key) === prev && urls(old) !== urls(list)) photoCache.delete(key); }, () => {});
+        }
         return list;
       });
       entry.p.catch(forget);                    // a failed try is not remembered, so the next click asks again
@@ -807,7 +813,9 @@ td.user{font-family:var(--mono);font-size:13px}
     const newPage = () => {
       page = out.addPage([W, H]); pageNo++; y = H - M;
       page.drawText('Product count', { x: M, y: y - 12, size: 13, font: bold });
-      page.drawText(`${safe(baseName())}  ·  ${state.order.length} boxes  ·  page ${pageNo}${byLocation() ? '  ·  in shelf order' : ''}`, { x: M, y: y - 25, size: 7.5, font, color: rgb(.35, .35, .35) });
+      // beside the title, where it always fits (the file-name line below can already fill the page width)
+      if (byLocation()) page.drawText('in shelf order', { x: M + bold.widthOfTextAtSize('Product count', 13) + 8, y: y - 12, size: 7.5, font, color: rgb(.35, .35, .35) });
+      page.drawText(`${safe(baseName())}  ·  ${state.order.length} boxes  ·  page ${pageNo}`, { x: M, y: y - 25, size: 7.5, font, color: rgb(.35, .35, .35) });
       y -= 40;
       page.drawText('UNITS', { x: M, y, size: 7, font: bold }); page.drawText('PRODUCT', { x: M + 40, y, size: 7, font: bold }); page.drawText(showLoc ? 'LOCATION' : 'BOXES', { x: colX, y, size: 7, font: bold });
       y -= 4; page.drawLine({ start: { x: M, y }, end: { x: W - M, y }, thickness: .6, color: rgb(.6, .6, .6) }); y -= lh;
