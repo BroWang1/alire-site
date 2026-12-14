@@ -269,7 +269,7 @@ function shape(recs: any[]): BinRow[] {
 // The whole inventory, page by page. Throws rather than hand back a part of it: a short answer saved as the
 // full list would show products as "not in 4Seller".
 async function pullAll(): Promise<{ rows: BinRow[]; total: number }> {
-  const call = await openMcp(), seen = new Set<string>(), recs: any[] = [], stopAt = Date.now() + 60_000;
+  const stopAt = Date.now() + 60_000, call = await openMcp(), seen = new Set<string>(), recs: any[] = [];
   let total: number | null = null, lastFull = true;
   for (let page = 1; ; page++) {
     if (page > 200 || Date.now() > stopAt) throw new Fail(502, "the 4Seller inventory took too long to read");
@@ -282,14 +282,20 @@ async function pullAll(): Promise<{ rows: BinRow[]; total: number }> {
   if (total !== null ? recs.length < total : (lastFull || !recs.length)) throw new Fail(502, `4Seller gave ${recs.length} of ${total ?? "an unknown number of"} inventory rows`);
   return { rows: shape(recs), total: recs.length };
 }
-async function readCopy(): Promise<{ rows: BinRow[]; pulled_at: string | null }> {
-  const { data, error } = await admin.from("fourseller_bins").select("rows, pulled_at").eq("id", 1).maybeSingle();
+async function readCopy(): Promise<{ rows: BinRow[]; pulled_at: string | null; last_error?: string | null }> {
+  const { data, error } = await admin.from("fourseller_bins").select("rows, pulled_at, last_error").eq("id", 1).maybeSingle();
   if (error || !data) throw new Fail(500, "the bin list table is not set up" + (error ? ": " + error.message : ""));
-  return { rows: Array.isArray(data.rows) ? data.rows as BinRow[] : [], pulled_at: data.pulled_at };
+  return { rows: Array.isArray(data.rows) ? data.rows as BinRow[] : [], pulled_at: data.pulled_at, last_error: data.last_error };
 }
+const EMPTY_COPY = { rows: [], total: null, pulled_at: null, pulling_until: null, last_error: null };
+let failed: { at: number; e: unknown } | null = null;                 // this instance's short memory of "cannot be read"
 const setCopy = (patch: Record<string, unknown>) => admin.from("fourseller_bins").update(patch).eq("id", 1).then(() => {}, () => {});
 async function bins(): Promise<Bins> {
   if (mem && Date.now() - mem.read < 20_000) return mem.bins;
+  if (failed && Date.now() - failed.at < 20_000) throw failed.e;
+  try { return await binsNow(); } catch (e) { failed = { at: Date.now(), e }; throw e; }
+}
+async function binsNow(): Promise<Bins> {
   let copy = await readCopy();
   const age = () => copy.pulled_at ? Date.now() - new Date(copy.pulled_at).getTime() : Infinity;
   if (age() > FRESH_MS) {
@@ -301,9 +307,12 @@ async function bins(): Promise<Bins> {
       else {
         try {
           const p = await pullAll(), now = new Date().toISOString();
-          if ((await conn()).status !== "connected") throw new Fail(409, "4Seller is not connected", "not_connected");   // disconnected meanwhile: keep nothing
           const { error: saveError } = await admin.from("fourseller_bins").update({ rows: p.rows, total: p.total, pulled_at: now, pulling_until: null, last_error: null }).eq("id", 1);
           if (saveError) throw new Fail(500, "could not save the bin list: " + saveError.message);
+          if ((await conn()).status === "not_connected") {      // disconnected while this read was under way: keep nothing
+            await setCopy(EMPTY_COPY); copy = { rows: [], pulled_at: null }; mem = null;
+            throw new Fail(409, "4Seller is not connected", "not_connected");
+          }
           copy = { rows: p.rows, pulled_at: now };
           await setConn({ last_ok_at: now }).catch(() => {});
         } catch (e) {
@@ -312,8 +321,9 @@ async function bins(): Promise<Bins> {
           if (age() > STALE_MS) throw e;          // nothing recent enough to show instead
         }
       }
-    } else if (age() > STALE_MS) {                // nothing to show and someone else is reading 4Seller (or it just failed): wait a little
-      for (let i = 0; i < 8 && age() > STALE_MS; i++) { await sleep(1500); copy = await readCopy(); }
+    } else if (age() > STALE_MS) {                // nothing to show and someone else is reading 4Seller (or it just failed)
+      if (copy.last_error) throw new Fail(502, "4Seller could not be read");   // it just failed: do not make the page wait
+      for (let i = 0; i < 8 && age() > STALE_MS && !copy.last_error; i++) { await sleep(1500); copy = await readCopy(); }
       if (age() > STALE_MS) throw new Fail(503, "4Seller is being read, try again in a moment", "busy");
     }
   }
@@ -392,6 +402,7 @@ Deno.serve(async (req) => {
         return json(502, { error: "4Seller did not accept the sign-in. " + why });
       }
       await saveTokens(res.body, false, { connected_by: email, connected_at: new Date().toISOString() });
+      await setCopy(EMPTY_COPY); mem = null; failed = null;   // a new sign-in starts with a fresh bin list
       await log("fourseller_connected", { refresh: !!res.body.refresh_token, expires_in: res.body.expires_in ?? null });
       // Prove it by reading one row.
       let total: number | null = null, readError: string | null = null;
@@ -422,7 +433,7 @@ Deno.serve(async (req) => {
     if (action === "disconnect") {
       await setConn({ status: "not_connected", access_expires_at: null, refreshing_until: null, last_error: null });
       await dropSecret("access_token"); await dropSecret("refresh_token");
-      await setCopy({ rows: [], total: null, pulled_at: null, pulling_until: null, last_error: null }); mem = null;   // the label sorter stops showing bins
+      await setCopy(EMPTY_COPY); mem = null; failed = null;   // the label sorter stops showing bins
       await log("fourseller_disconnected", {});
       return json(200, { ok: true });
     }
