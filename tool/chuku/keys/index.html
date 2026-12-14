@@ -40,13 +40,14 @@ input[type=checkbox]{width:auto} label.inline{display:flex;gap:8px;align-items:c
 details summary{cursor:pointer;color:var(--muted);font-size:14px}
 .switch{display:flex;gap:10px;align-items:center;padding:10px 12px;border:1px solid var(--line);border-radius:8px}
 .switch input{width:20px;height:20px}
+table.fs{border-collapse:collapse;width:100%;font-size:14px} table.fs th,table.fs td{text-align:left;padding:5px 8px;border-bottom:1px solid var(--line);vertical-align:top} table.fs th{color:var(--muted);font-weight:500} .scroll{overflow-x:auto}
 @media (max-width:640px){ .row .btn{flex:1 1 auto} }
 </style>
 </head>
 <body>
 <div class="stack">
   <header class="row" data-chuku-app>
-    <div class="grow"><h1>Chuku Keys</h1><p class="muted">Shop tokens, daily label email, ignored buyers.</p></div>
+    <div class="grow"><h1>Chuku Keys</h1><p class="muted">Shop tokens, daily label email, ignored buyers, 4Seller.</p></div>
     <nav class="nav row"><a href="/tool/chuku/data/">Data</a><a class="on" href="/tool/chuku/keys/">Keys</a><a href="/tool/chuku/order-management/">Orders</a><a href="/tool/chuku/pay/">Packer pay</a></nav>
     <div class="row"><span class="muted" id="whoEmail"></span><button class="btn" id="signOut">Sign out</button></div>
   </header>
@@ -67,10 +68,30 @@ details summary{cursor:pointer;color:var(--muted);font-size:14px}
       </div>
     </section>
 
+    <section class="panel stack" id="fsBox">
+      <div class="row"><h2 class="grow">4Seller (inventory and bin locations)</h2><span id="fsPill"></span></div>
+      <p class="muted" id="fsText">Checking…</p>
+      <div class="row"><button class="btn primary" id="fsConnect" hidden>Connect 4Seller</button><button class="btn" id="fsSample" hidden>Show a sample</button><button class="btn danger" id="fsDisconnect" hidden>Disconnect</button><span class="msg" id="fsMsg"></span></div>
+      <div id="fsOut" class="scroll"></div>
+    </section>
+
     <section class="stack" id="keys"><p class="muted">Loading…</p></section>
   </main>
 </div>
 
+<script>
+// 4Seller sends the browser back to this page with ?code=…&state=fs…  Take them out of the address before the
+// sign-in gate loads (it reads the address too), and keep them for the 4Seller box below.
+(() => {
+  const q = new URLSearchParams(location.search), state = q.get('state') || '';
+  // A refusal from 4Seller may come back without the state; it still must not reach the gate, which would read it
+  // as a failed Chuku sign-in. (Chuku's own sign-in answers come in the # part or carry error_code.)
+  const refused = !state && q.has('error') && !q.has('error_code') && !location.hash;
+  if (!state.startsWith('fs') && !refused) return;
+  window.__fsBack = { code: q.get('code') || '', state, error: q.get('error') || '', why: q.get('error_description') || '' };
+  history.replaceState(null, '', location.pathname);
+})();
+</script>
 <script src="/tool/chuku-config.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.min.js"></script>
 <script src="/tool/chuku/gate.js"></script>
@@ -89,8 +110,8 @@ details summary{cursor:pointer;color:var(--muted);font-size:14px}
   $('toggleAdd').addEventListener('click', () => { const f = $('addForm'); f.hidden = !f.hidden; $('toggleAdd').textContent = f.hidden ? 'Show' : 'Hide'; });
   $('signOut').addEventListener('click', () => window.ChukuGate.signOut());
 
-  async function call(body) {
-    const { data, error } = await sb.functions.invoke('chuku-keys', { body });
+  async function call(body, fn = 'chuku-keys') {
+    const { data, error } = await sb.functions.invoke(fn, { body });
     if (error) {
       let detail = error.message;
       try { const r = error.context && (await error.context.json()); if (r && r.error) detail = r.error; } catch {}
@@ -206,7 +227,75 @@ details summary{cursor:pointer;color:var(--muted);font-size:14px}
     finally { btn.disabled = false; }
   });
 
-  window.ChukuGate.ready(({ email }) => { $('whoEmail').textContent = email; load(); });
+  // ---------- 4Seller ----------
+  // Connect once: the browser goes to 4Seller's own sign-in page and comes back here with a one-time code.
+  // The server trades the code for the sign-in and keeps it. This page never sees it.
+  const fs = body => call(body, 'chuku-4seller');
+  const fsSay = (t, cls) => { $('fsMsg').textContent = t; $('fsMsg').className = 'msg ' + (cls || ''); };
+  function fsRender(s) {
+    const on = s.status === 'connected', again = s.status === 'needs_signin';
+    $('fsPill').innerHTML = on ? '<span class="pill good">connected</span>' : again ? '<span class="pill bad">needs a new sign-in</span>' : '<span class="pill warn">not connected</span>';
+    $('fsText').textContent = on
+      ? `Connected by ${s.connected_by || '?'} on ${fmtWhen(s.connected_at)}. Last read ${fmtWhen(s.last_ok_at)}. Chuku only reads from 4Seller; it never changes stock.${s.last_error ? ' Last problem: ' + s.last_error : ''}`
+      : again
+        ? `4Seller stopped accepting the saved sign-in${s.last_error ? ' (' + s.last_error + ')' : ''}. Connect again.`
+        : 'Not connected. Press Connect and sign in on 4Seller\'s own page. After that Chuku can pull SKU, warehouse, bin location and stock by itself. Chuku only reads; it never changes stock.';
+    $('fsConnect').hidden = on; $('fsConnect').textContent = again ? 'Connect 4Seller again' : 'Connect 4Seller';
+    $('fsSample').hidden = !on; $('fsDisconnect').hidden = !on && !again;
+    if (!on) $('fsOut').innerHTML = '';
+    delete $('fsDisconnect').dataset.sure; $('fsDisconnect').textContent = 'Disconnect';     // an unanswered "are you sure" does not stay armed
+  }
+  async function fsLoad() {
+    try { fsRender(await fs({ action: 'status' })); }
+    catch (e) { $('fsPill').innerHTML = ''; $('fsText').textContent = 'Could not check 4Seller: ' + e.message; }
+  }
+  async function fsBack(back) {
+    if (back.error || !back.code) { fsSay('4Seller did not finish the sign-in' + (back.why || back.error ? ': ' + (back.why || back.error) : '') + '. Press Connect to try again.', 'err'); return; }
+    fsSay('Finishing the 4Seller sign-in…');
+    try {
+      const r = await fs({ action: 'finish', code: back.code, state: back.state });
+      fsSay(r.read_error ? 'Connected, but the first read failed: ' + r.read_error : `Connected. 4Seller has ${r.rows ?? 'some'} inventory rows.`, r.read_error ? 'err' : 'ok');
+      try { localStorage.setItem('fsChanged', String(Date.now())); } catch {}     // other open Chuku tabs re-read the status
+    } catch (e) { fsSay(e.message, 'err'); }
+  }
+  $('fsConnect').addEventListener('click', async () => {
+    $('fsConnect').disabled = true; fsSay('Opening 4Seller…');
+    try {
+      const r = await fs({ action: 'start' });
+      if (!String(r.url).startsWith('https://www.4seller.com/')) throw new Error('unexpected sign-in address');
+      location.href = r.url;
+    } catch (e) { fsSay(e.message, 'err'); $('fsConnect').disabled = false; }
+  });
+  $('fsSample').addEventListener('click', async () => {
+    $('fsSample').disabled = true; fsSay('Reading from 4Seller…');
+    try {
+      const r = await fs({ action: 'sample' }), rows = (r.rows || []).slice(0, 25);
+      $('fsOut').innerHTML = rows.length
+        ? `<table class="fs"><thead><tr><th>SKU</th><th>Product</th><th>Warehouse</th><th>Bin location</th><th>On hand</th></tr></thead><tbody>${rows.map(x => `<tr><td class="mono">${esc(x.sku)}</td><td>${esc(x.product)}</td><td>${esc(x.warehouse)}</td><td class="mono">${esc(x.location)}</td><td class="mono">${esc(x.on_hand)}</td></tr>`).join('')}</tbody></table>`
+        : '<p class="muted">4Seller answered with no inventory rows.</p>';
+      fsSay(`${r.total ?? rows.length} inventory rows in 4Seller. Showing the first ${rows.length}.`, 'ok');
+      fsLoad();
+    } catch (e) { fsSay(e.message, 'err'); fsLoad(); }
+    $('fsSample').disabled = false;
+  });
+  $('fsDisconnect').addEventListener('click', async () => {
+    if ($('fsDisconnect').dataset.sure !== '1') { $('fsDisconnect').dataset.sure = '1'; $('fsDisconnect').textContent = 'Yes, disconnect'; fsSay('Forget the 4Seller sign-in on our server? Nothing changes in 4Seller.'); return; }
+    $('fsDisconnect').disabled = true; fsSay('Disconnecting…');
+    try { await fs({ action: 'disconnect' }); fsSay('Disconnected.', 'ok'); } catch (e) { fsSay(e.message, 'err'); }
+    delete $('fsDisconnect').dataset.sure; $('fsDisconnect').textContent = 'Disconnect'; $('fsDisconnect').disabled = false;
+    fsLoad();
+  });
+
+  window.addEventListener('storage', e => { if (e.key === 'fsChanged') fsLoad(); });
+  // Coming back from 4Seller with the Back button restores the page as it was left: free the button again.
+  window.addEventListener('pageshow', () => { $('fsConnect').disabled = false; if ($('fsMsg').textContent === 'Opening 4Seller…') fsSay(''); });
+
+  window.ChukuGate.ready(async ({ email }) => {
+    $('whoEmail').textContent = email; load();
+    const back = window.__fsBack; window.__fsBack = null;
+    if (back) await fsBack(back);
+    fsLoad();
+  });
 })();
 </script>
 </body>
