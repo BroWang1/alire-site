@@ -6,7 +6,7 @@
 // Called from /tool/chuku/keys with the signed-in user's JWT, allowed users only. One action is public:
 //       { action: "locations", skus: ["TOY-NV-0137", ...] }   bin locations of those SKU codes, for the public label sorter.
 //         It answers from a copy of the bin list kept in this project (table fourseller_bins) and re-reads 4Seller
-//         at most once every 2 minutes, whoever asks. It gives bin codes only (no names, stock or cost), and what the
+//         at most once every 2 minutes, whoever asks. It gives bin codes and product photo links only (no names, stock or cost), and what the
 //         caller sends is only compared with that copy: it never reaches 4Seller.
 //         With products: ["JIE STAR ...", ...] (names as the slips print them) it also answers, for the names on the
 //         approved match list (table sku_matches), the 4Seller SKU and its bins.
@@ -270,11 +270,11 @@ const STALE_MS = 6 * 3600_000;          // when 4Seller cannot be read, a copy o
 const skuKey = (v: unknown) => String(v ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");   // TOY-BK0141-A and TOY-BK-0141-A are the same SKU
 const noBin = (name: string) => !name || /^default\b/i.test(name);   // 4Seller's built-in "Default" location is not a bin
 type BinRow = { sku: string; bins: string[]; image?: string; image_odd?: true };
-type Bins = { at: number; map: Map<string, string[]> };
+type Bins = { at: number; map: Map<string, string[]>; photo: Map<string, string> };   // both by skuKey
 let mem: { read: number; bins: Bins } | null = null;                  // this instance's own short memory of the copy
 
 // One entry per SKU: the bins that hold stock; when none holds stock, every bin the SKU has. And its photo's address
-// when 4Seller has one (kept in the copy only; the public lookup does not give it out).
+// when 4Seller has one.
 function shape(recs: any[]): BinRow[] {
   const by = new Map<string, { sku: string; all: string[]; stocked: string[]; image: string | null; odd: boolean }>();
   for (const r of recs) {
@@ -352,9 +352,13 @@ async function binsNow(): Promise<Bins> {
       if (age() > STALE_MS) throw new Fail(503, "4Seller is being read, try again in a moment", "busy");
     }
   }
-  const map = new Map<string, string[]>();
-  for (const r of copy.rows) { const k = skuKey(r?.sku); if (k) map.set(k, Array.isArray(r.bins) ? r.bins.map(String) : []); }
-  const out = { at: new Date(copy.pulled_at!).getTime(), map };
+  const map = new Map<string, string[]>(), photo = new Map<string, string>();
+  for (const r of copy.rows) {
+    const k = skuKey(r?.sku); if (!k) continue;
+    map.set(k, Array.isArray(r.bins) ? r.bins.map(String) : []);
+    const u = imageUrl(r.image); if (u) photo.set(k, u);
+  }
+  const out = { at: new Date(copy.pulled_at!).getTime(), map, photo };
   mem = { read: Date.now(), bins: out };
   return out;
 }
@@ -412,13 +416,14 @@ Deno.serve(async (req) => {
   if (!body || typeof body !== "object") return json(400, { error: "bad json" });
   const action = String(body.action ?? "");
 
-  // Public: bin codes for the SKU codes given. Says nothing else, and never why a read failed.
+  // Public: bin codes and photo links for the SKU codes given. Says nothing else, and never why a read failed.
   if (action === "locations") {
     try {
       const asked = (Array.isArray(body.skus) ? body.skus.slice(0, 500) : []).filter((x) => typeof x === "string" || typeof x === "number").map((x) => String(x).slice(0, 60)).filter(Boolean);
       const b = await bins();
-      const locations: Record<string, string[]> = {}, known: string[] = [];
-      for (const sku of asked) { const hit = b.map.get(skuKey(sku)); if (!hit) continue; known.push(sku); if (hit.length) locations[sku] = hit; }
+      const locations: Record<string, string[]> = {}, known: string[] = [], photos: Record<string, string> = {};
+      const addPhoto = (sku: string) => { const u = b.photo.get(skuKey(sku)); if (u) photos[sku] = u; };
+      for (const sku of asked) { const hit = b.map.get(skuKey(sku)); if (!hit) continue; known.push(sku); if (hit.length) locations[sku] = hit; addPhoto(sku); }
       // Product names on the approved match list. A problem here never costs the caller the bins above.
       const matches: Record<string, { sku: string; bins: string[] }> = {}, absent: string[] = [];
       const names = (Array.isArray(body.products) ? body.products.slice(0, 500) : []).filter((x) => typeof x === "string" && x) as string[];
@@ -429,11 +434,11 @@ Deno.serve(async (req) => {
             const name = full.slice(0, NAME_MAX), m = list.get(nameKey(name)); if (!m) continue;
             if (m.status === "none") { absent.push(name); continue; }
             const hit = m.status === "approved" && m.sku ? b.map.get(skuKey(m.sku)) : undefined;
-            if (hit) matches[name] = { sku: String(m.sku), bins: hit };      // a SKU 4Seller no longer has is not shown
+            if (hit) { matches[name] = { sku: String(m.sku), bins: hit }; addPhoto(String(m.sku)); }      // a SKU 4Seller no longer has is not shown
           }
         } catch { /* no match list: the slip SKUs still work */ }
       }
-      return json(200, { ok: true, asked: asked.length, known, locations, matches, absent, as_of: new Date(b.at).toISOString() });
+      return json(200, { ok: true, asked: asked.length, known, locations, matches, absent, photos, as_of: new Date(b.at).toISOString() });
     } catch (e) {
       return json(200, { ok: false, error: e instanceof Fail && e.code === "not_connected" ? "4Seller is not connected" : e instanceof Fail && e.code === "busy" ? "4Seller is being read, try again in a moment" : "4Seller could not be read" });
     }
