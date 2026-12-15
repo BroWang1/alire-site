@@ -244,10 +244,15 @@ async function openMcp(): Promise<Call> {
   throw new Fail(502, "4Seller did not open the connection");
 }
 
+// The product photo's address as 4Seller gives it: an https address, or null. Anything else is not shown.
+function imageUrl(v: unknown): string | null {
+  const x: any = Array.isArray(v) ? v[0] : v, t = String((x && typeof x === "object" ? x.url ?? x.src : x) ?? "").trim();
+  try { const u = new URL(t.startsWith("//") ? "https:" + t : t); return u.protocol === "https:" && !u.username && u.href.length <= 1000 ? u.href : null; } catch { return null; }
+}
 // One inventory row, only the fields Chuku uses.
 const row = (r: any) => ({
   sku: r?.sku ?? null, product: r?.productName ?? null, warehouse: r?.warehouseName ?? null, location: r?.locationName ?? null,
-  on_hand: r?.onHandQty ?? null, available: r?.availableQty ?? null, safety_stock: r?.safetyStockQty ?? null,
+  image: imageUrl(r?.image), on_hand: r?.onHandQty ?? null, available: r?.availableQty ?? null, safety_stock: r?.safetyStockQty ?? null,
 });
 const records = (d: any): any[] => Array.isArray(d?.records) ? d.records : Array.isArray(d?.result?.records) ? d.result.records : Array.isArray(d?.data?.records) ? d.data.records : [];
 const totalOf = (d: any): number | null => { const t = d?.total ?? d?.result?.total ?? d?.data?.total; return Number.isFinite(Number(t)) ? Number(t) : null; };
@@ -257,21 +262,23 @@ const FRESH_MS = 2 * 60_000;            // 4Seller is read at most this often fo
 const STALE_MS = 6 * 3600_000;          // when 4Seller cannot be read, a copy older than this is not shown
 const skuKey = (v: unknown) => String(v ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");   // TOY-BK0141-A and TOY-BK-0141-A are the same SKU
 const noBin = (name: string) => !name || /^default\b/i.test(name);   // 4Seller's built-in "Default" location is not a bin
-type BinRow = { sku: string; bins: string[] };
+type BinRow = { sku: string; bins: string[]; image?: string };
 type Bins = { at: number; map: Map<string, string[]> };
 let mem: { read: number; bins: Bins } | null = null;                  // this instance's own short memory of the copy
 
-// One entry per SKU: the bins that hold stock; when none holds stock, every bin the SKU has.
+// One entry per SKU: the bins that hold stock; when none holds stock, every bin the SKU has. And its photo's address
+// when 4Seller has one (kept in the copy only; the public lookup does not give it out).
 function shape(recs: any[]): BinRow[] {
-  const by = new Map<string, { sku: string; all: string[]; stocked: string[] }>();
+  const by = new Map<string, { sku: string; all: string[]; stocked: string[]; image: string | null }>();
   for (const r of recs) {
     const sku = String(r?.sku ?? "").trim(), k = skuKey(sku); if (!k) continue;
-    const e = by.get(k) ?? { sku, all: [], stocked: [] }; by.set(k, e);
+    const e = by.get(k) ?? { sku, all: [], stocked: [], image: null }; by.set(k, e);
+    e.image ??= imageUrl(r?.image);
     const bin = String(r?.locationName ?? "").trim(); if (noBin(bin)) continue;
     if (!e.all.includes(bin)) e.all.push(bin);
     if (Number(r?.onHandQty) > 0 && !e.stocked.includes(bin)) e.stocked.push(bin);
   }
-  return [...by.values()].map((e) => ({ sku: e.sku, bins: e.stocked.length ? e.stocked : e.all }));
+  return [...by.values()].map((e) => ({ sku: e.sku, bins: e.stocked.length ? e.stocked : e.all, ...(e.image ? { image: e.image } : {}) }));
 }
 // The whole inventory, page by page. Throws rather than hand back a part of it: a short answer saved as the
 // full list would show products as "not in 4Seller".

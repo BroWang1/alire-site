@@ -94,11 +94,11 @@ grant execute on function fourseller_client_set(text, text) to service_role;
 grant execute on function fourseller_client_reset()         to service_role;
 
 -- ---------- the bin list for the public label sorter ----------
--- A copy of "which SKU is in which bin" (nothing else: no names, stock or cost). The public label sorter is
+-- A copy of "which SKU is in which bin" and the address of its photo (nothing else: no names, stock or cost). The public label sorter is
 -- answered from this copy, so however often that page is asked, 4Seller is read at most once every 2 minutes.
 create table if not exists fourseller_bins (
   id            int primary key default 1 check (id = 1),
-  rows          jsonb not null default '[]',     -- [{ "sku": "TOY-NV-0137", "bins": ["B-1-02"] }]
+  rows          jsonb not null default '[]',     -- [{ "sku": "TOY-NV-0137", "bins": ["B-1-02"], "image": "https://..." }]
   total         int,
   pulled_at     timestamptz,
   pulling_until timestamptz,                     -- one pull at a time
