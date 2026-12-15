@@ -470,10 +470,13 @@ async function saveMatches(given: { product?: unknown; sku?: unknown }[], email:
   if (bad.length) throw new Fail(422, "not a SKU in 4Seller: " + bad.join(", ") + ". Nothing was saved.");
   if (!rows.size) throw new Fail(422, "nothing to save");
   // A page opened before someone else decided must not undo that decision without a word.
-  const current = await readMatches(), taken = [...rows.values()].filter((r) => { const m = current.get(r.name_key); return !!m && m.status !== "suggested" && (m.status !== r.status || skuKey(m.sku) !== skuKey(r.sku)); });
+  const current = await readMatches(), has = (sku: string) => b.map.has(skuKey(sku)) || bundles.has(skuKey(sku));
+  // Open again when the approved SKU is no longer in 4Seller.
+  const open = (m?: Match) => !m || m.status === "suggested" || (Date.now() - b.at < FRESH_MS + 60_000 && gone(m, has));
+  const taken = [...rows.values()].filter((r) => { const m = current.get(r.name_key); return !!m && !open(m) && (m.status !== r.status || skuKey(m.sku) !== skuKey(r.sku)); });
   if (taken.length) throw new Fail(409, "already decided: " + taken.map((r) => r.product).join("; ") + ". Press Refresh; to change one, undo it first. Nothing was saved.");
   // Already decided the same way: left as it is, so it stays the decision of whoever made it.
-  const fresh = [...rows.values()].filter((r) => (current.get(r.name_key)?.status ?? "suggested") === "suggested");
+  const fresh = [...rows.values()].filter((r) => open(current.get(r.name_key)));
   const { error } = fresh.length ? await admin.from("sku_matches").upsert(fresh, { onConflict: "name_key" }) : { error: null };
   if (error) throw new Fail(500, "could not save the matches: " + error.message);
   matchMem = null;
@@ -490,26 +493,30 @@ type Missing = { name_key: string; product: string; title: string; units: number
 // A suggestion that was undone is no guess any more: someone said it was wrong.
 const guessOf = (m?: Match) => m?.sku && m.note !== "check: undone" ? { guess: m.sku, note: m.note } : { guess: null, note: null };
 // Does 4Seller (or the bundle list) have this SKU? null = that cannot be told now, and then no SKU is called wrong.
-// The saved copy is enough to find what may be wrong; now = true asks 4Seller when the copy is older than 2 minutes.
+// The saved copy is enough to find what may be wrong; now = true needs a list just read from 4Seller (bins() also hands
+// out an older copy when 4Seller cannot be read: that is not good enough to call a SKU wrong).
 type Has = ((sku: string) => boolean) | null;
 async function skuCheck(now: boolean): Promise<Has> {
   try {
-    const keys = now ? new Set((await bins()).map.keys()) : new Set((await readCopy()).rows.map((r) => skuKey(r?.sku))), bundles = await readBundles();
+    const b = now ? await bins() : null; if (b && Date.now() - b.at > FRESH_MS + 60_000) return null;
+    const keys = b ? new Set(b.map.keys()) : new Set((await readCopy()).rows.map((r) => skuKey(r?.sku))), bundles = await readBundles();
     return keys.size ? (sku) => keys.has(skuKey(sku)) || bundles.has(skuKey(sku)) : null;
   } catch { return null; }
 }
 // Products on recent slips of real Whatnot orders that print no SKU, or one 4Seller does not have. A name whose own
 // newest slips print a good SKU is left out: its listing has been put right. decided: also the ones a person already gave
-// a SKU (the packer sees their bin, but Whatnot still has to be put right).
+// a SKU (the packer sees their bin, but Whatnot still has to be put right). An approved SKU 4Seller no longer has counts
+// as no answer.
+const gone = (m: Match | undefined, has: Has) => m?.status === "approved" && !!has && !has(String(m.sku));
 async function missingSkus(list: Map<string, Match>, has: Has, decided = false): Promise<Missing[]> {
   const { data, error } = await admin.rpc("sku_slip_products", { p_days: 45 });
   if (error) throw new Fail(500, "the missing-SKU list is not set up (run chuku/sku-alerts.sql): " + error.message);
   const good = new Map<string, string>(), by = new Map<string, Missing>(), wrong = (sku: unknown) => !sku || (!!has && !has(String(sku)));
   for (const r of data ?? []) if (!wrong(r.sku) && String(r.last_date) > (good.get(r.product) ?? "")) good.set(r.product, String(r.last_date));
   for (const r of data ?? []) {
-    const product = String(r.product ?? "").slice(0, NAME_MAX), key = nameKey(product), date = String(r.last_date ?? ""), m = list.get(key), status = m?.status ?? "suggested";
+    const product = String(r.product ?? "").slice(0, NAME_MAX), key = nameKey(product), date = String(r.last_date ?? ""), m = list.get(key), status = gone(m, has) ? "suggested" : m?.status ?? "suggested";
     if (!wrong(r.sku) || !key || (good.get(r.product) ?? "") >= date || !(status === "suggested" || (decided && status === "approved"))) continue;
-    const e = by.get(key) ?? { name_key: key, product, title: String(r.title ?? "").slice(0, NAME_MAX), units: 0, last_date: null, slip_sku: "", sku: status === "approved" ? m!.sku : null, ...guessOf(m) }; by.set(key, e);
+    const e = by.get(key) ?? { name_key: key, product, title: String(r.title ?? "").slice(0, NAME_MAX), units: 0, last_date: null, slip_sku: "", sku: status === "approved" ? m!.sku : null, ...(m?.sku && has && !has(m.sku) ? guessOf() : guessOf(m)) }; by.set(key, e);
     e.units += Number(r.units) || 0;
     if (date > (e.last_date ?? "") || (date === e.last_date && r.sku)) { e.last_date = date; e.slip_sku = String(r.sku ?? "").slice(0, 60); }
   }
@@ -540,7 +547,8 @@ const table = (rows: Line[]) => ({ tag: "table", page_size: 10, row_height: "mid
 // The same without a table, for when Lark does not take one.
 const plain = (rows: Line[]) => textBlock(rows.map((r) => `\u2022 ${r.p}\n   4Seller: ${r.s}. Whatnot: ${r.w}`).join("\n"));
 // What a slip prints as SKU is shown only when it looks like a code, so a made-up slip cannot put words or links in the group.
-const codeOf = (sku: string) => /^(?=.*\d)[A-Z0-9][A-Z0-9_\/-]{0,29}$/i.test(sku) ? sku : "";
+// 3 to 20 characters, at most 6 digits, no word of 5 letters.
+const codeOf = (sku: string) => /^(?=.{3,20}$)(?=.*\d)(?!(?:.*\d){7})(?!.*[A-Z]{5})[A-Z0-9]+(?:[-_][A-Z0-9]+){0,3}$/i.test(sku) ? sku : "";
 function lineOf(e: { title: string; slip_sku: string; sku: string | null; guess: string | null }): Line {
   const code = codeOf(e.slip_sku), old = e.slip_sku && (code || "the SKU it has now"), p = e.title.length > 90 ? e.title.slice(0, 89) + "\u2026" : e.title;
   if (e.sku) return { p, s: e.sku, w: old ? `Change ${old} to this SKU` : "Add this SKU" };
@@ -577,11 +585,13 @@ type Said = { name_key: string; product: string; times: number; first_sent_at: s
 // nobody gave a SKU, or an order from after the message still prints the wrong thing.
 async function nextAlert(now = false): Promise<{ fresh: Missing[]; again: Missing[]; said: Map<string, Said> }> {
   const all = await missingSkus(await readMatches(), await skuCheck(now), true), by = new Map<string, Missing>(), said = new Map<string, Said>();
-  // One line per Whatnot title: from here on name_key is the title's key, as in sku_alerts.
+  // One line per Whatnot title: from here on name_key is the title's key, as in sku_alerts. A SKU is never shown under
+  // another product's name: not when the title is not the slip's own, nor when two products share a title.
   for (const e of all) {
     const key = nameKey(e.title); if (!key) continue;
+    if (!key.startsWith(e.name_key) && !e.name_key.startsWith(key)) e.sku = e.guess = null;
     const o = by.get(key); if (!o) { by.set(key, { ...e, name_key: key }); continue; }
-    o.units += e.units; o.sku ??= e.sku; o.guess ??= e.guess; if ((e.last_date ?? "") > (o.last_date ?? "")) { o.last_date = e.last_date; o.slip_sku = e.slip_sku; }
+    o.units += e.units; if (skuKey(o.sku ?? o.guess) !== skuKey(e.sku ?? e.guess)) o.sku = o.guess = null; else o.sku ??= e.sku; if ((e.last_date ?? "") > (o.last_date ?? "")) { o.last_date = e.last_date; o.slip_sku = e.slip_sku; }
   }
   const open = [...by.values()];
   for (let from = 0; from < 20_000; from += 1000) {
@@ -607,7 +617,7 @@ function sendAlert(url: string, fresh: Missing[], again: Missing[]) {
   return postLines(url, fresh.length ? `${n} product${one ? " needs its" : "s need their"} SKU fixed in Whatnot` : `Reminder: ${n} product${one ? " still needs its" : "s still need their"} SKU fixed in Whatnot`, rows.map(lineOf), [
     ...(fresh.length && again.length ? [`The last ${again.length === 1 ? "one was" : again.length + " were"} in an earlier message too.`] : []),
     ...(rows.some((e) => !e.sku) ? ["Press the button to find a SKU or say yes to a guess. The packer sees the bin after that."] : []),
-    ...(old ? ["A SKU 4Seller does not know can also be a bundle: those are added on the Keys page."] : []),
+    ...(old ? ["If a SKU that 4Seller does not have is a bundle (a set), do not change it. Tell the person who runs Chuku, who can add it on the Keys page."] : []),
   ], "Open the list");
 }
 async function runAlert(): Promise<Record<string, unknown>> {
@@ -632,7 +642,7 @@ async function runAlert(): Promise<Record<string, unknown>> {
       // be in the chat after all, so that is tried only once more.
       const { data: st } = await admin.from("sku_alert_state").select("unsure").eq("id", 1).maybeSingle(), unsure = bad.sure ? 0 : (Number(st?.unsure) || 0) + 1;
       if (unsure < 2) {
-        const back = [fresh.length ? await admin.from("sku_alerts").delete().in("name_key", fresh.map((e) => e.name_key)) : null, again.length ? await admin.from("sku_alerts").upsert(again.map((e) => said.get(e.name_key)!), { onConflict: "name_key" }) : null];
+        const back = [fresh.length ? await admin.from("sku_alerts").delete().eq("first_sent_at", now) : null, again.length ? await admin.from("sku_alerts").upsert(again.map((e) => said.get(e.name_key)!), { onConflict: "name_key" }) : null];
         for (const b of back) if (b?.error) throw new Fail(500, bad.why + "; and it could not be put back: " + b.error.message);
       }
       await setAlert({ unsure: unsure < 2 ? unsure : 0 });
@@ -866,18 +876,22 @@ Deno.serve(async (req) => {
     }
 
     if (action === "sku_list") {
-      const list = await readMatches(), has = await skuCheck(true), items = await missingForPage(list, has), { inventory, inventory_error } = await inventoryNow(await readBundles());
-      const photo = await bins().then((b) => b.photo, () => new Map<string, string>()), since = new Date(Date.now() - 7 * 86400_000).toISOString();
-      return json(200, { ok: true, owner: !!allowed, items, inventory_error,
+      const list = await readMatches(), has = await skuCheck(true), mine = (m?: Match) => !!m && m.decided_by === email && (m.decided_at ?? "") > since;
+      const since = new Date(Date.now() - 7 * 86400_000).toISOString(), items = await missingForPage(list, has), { inventory, inventory_error } = await inventoryNow(await readBundles());
+      const photo = await bins().then((b) => b.photo, () => new Map<string, string>());
+      const shown = (sku: string | null) => sku ? codeOf(sku) || "?" : "";        // "?" = something that does not look like a SKU
+      // Answered already, but the newest slips still print it wrong: Whatnot has to be put right.
+      const todo = (await missingSkus(list, has, true)).filter((e) => e.sku && !mine(list.get(e.name_key))).map((e) => ({ title: e.title, sku: e.sku, slip_sku: shown(e.slip_sku), units: e.units, last_date: e.last_date }));
+      return json(200, { ok: true, owner: !!allowed, items: items.map((e) => ({ ...e, slip_sku: shown(e.slip_sku) })), todo, checked: !!has, inventory_error,
         inventory: inventory.map((x) => ({ ...x, image: photo.get(skuKey(x.sku)) ?? null })),
-        done: [...list.values()].filter((m) => m.status !== "suggested" && forPage(m, has) && m.decided_by === email && (m.decided_at ?? "") > since).map((m) => ({ product: m.product, sku: m.sku, decided_at: m.decided_at })).sort((a, b) => String(b.decided_at).localeCompare(String(a.decided_at))) });
+        done: [...list.values()].filter((m) => m.status !== "suggested" && !gone(m, has) && forPage(m, has) && mine(m)).map((m) => ({ product: m.product, sku: m.sku, decided_at: m.decided_at })).sort((a, b) => String(b.decided_at).localeCompare(String(a.decided_at))) });
     }
 
     if (action === "sku_save") {
-      const product = String(body.product ?? "").trim().slice(0, NAME_MAX), key = nameKey(product), list = await readMatches();
+      const product = String(body.product ?? "").trim().slice(0, NAME_MAX), key = nameKey(product), list = await readMatches(), has = await skuCheck(false);
       if (body.sku !== null && !skuKey(body.sku)) return json(422, { error: "choose a SKU first" });
-      if ((list.get(key)?.status ?? "suggested") !== "suggested") { if (skuKey(list.get(key)!.sku) !== skuKey(body.sku)) return json(409, { error: "someone already answered this one. Press Refresh." }); return json(200, { ok: true, saved: { product, sku: list.get(key)!.sku } }); }
-      if (!(await missingForPage(list, await skuCheck(false))).some((e) => e.name_key === key)) return json(409, { error: "this product is not on the list any more. Press Refresh." });
+      if ((list.get(key)?.status ?? "suggested") !== "suggested" && !gone(list.get(key), has)) { if (skuKey(list.get(key)!.sku) !== skuKey(body.sku)) return json(409, { error: "someone already answered this one. Press Refresh." }); return json(200, { ok: true, saved: { product, sku: list.get(key)!.sku } }); }
+      if (!(await missingForPage(list, has)).some((e) => e.name_key === key)) return json(409, { error: "this product is not on the list any more. Press Refresh." });
       const [saved] = await saveMatches([{ product, sku: body.sku }], email);
       await log("sku_fill", saved);
       return json(200, { ok: true, saved });

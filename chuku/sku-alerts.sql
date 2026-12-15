@@ -83,16 +83,23 @@ language sql stable security definer set search_path = public as $$
     select distinct lower(c.shop) as shop, o->>'id' as id, o->'items' as items
       from wn_shipment_cache c cross join lateral jsonb_array_elements(c.orders) o
      where exists (select 1 from shop_keys k where lower(k.shop) = lower(c.shop) and k.removed_at is null))
-  select i.product, i.sku, min(t.title), sum(i.qty), max(i.order_date)
+  select i.product, i.sku, (array_agg(t.title order by t.fit, t.title))[1], sum(i.qty), max(i.order_date)
     from items i join orders r on r.shop = lower(i.shop) and r.id = i.order_number
+    -- Whatnot's name for the slip's product. An order can hold several: the same name first, then one that begins like
+    -- the other, then one with the same first letters.
     cross join lateral (
-      select regexp_replace(x->>'title', '\s+#\d+(\s*\[[^\]]*\])?\s*$', '') as title
-        from jsonb_array_elements(r.items) x where coalesce(x->>'title', '') <> ''
-       order by lower(left(x->>'title', 8)) = lower(left(i.product, 8)) desc, 1 limit 1) t
+      select w.title, case when w.k = p.k then 0 when starts_with(w.k, p.k) or starts_with(p.k, w.k) then 1 when left(w.k, 8) = left(p.k, 8) then 2 else 3 end as fit
+        from (select lower(regexp_replace(i.product, '[^[:alnum:]]', '', 'g')) as k) p
+       cross join lateral (
+         select n.title, lower(regexp_replace(n.title, '[^[:alnum:]]', '', 'g')) as k
+           from jsonb_array_elements(r.items) x
+          cross join lateral (select regexp_replace(x->>'title', '\s+#\d+(\s*\[[^\]]*\])?\s*$', '') as title) n
+          where coalesce(x->>'title', '') <> '') w
+       order by 2, 1 limit 1) t
    where i.sku is not null and i.order_date >= current_date - p_days
      and i.product not ilike '%giveaway%'
    group by i.product, i.sku
-   order by (i.sku = '') desc, 3 desc
+   order by (i.sku = '') desc, 4 desc
    limit 1000;
 $$;
 
