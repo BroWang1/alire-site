@@ -175,6 +175,7 @@ td.user{font-family:var(--mono);font-size:13px}
     <p><b>Local pickup</b> slips, marked LOCAL PICKUP in their header, have no label. When included they sit together at the end and count in the product count; untick the option to leave them out of the PDF, the count and the index.</p>
     <p><b>Shelf locations.</b> When slip rows print a SKU under the order number, the product count shows the bin location for that SKU, read from the 4Seller inventory (the bins that hold stock; the list is re-read from 4Seller every 2 minutes at most). Where there is no shelf to show it says why: “no SKU” (the slip printed none), “no shelf” (4Seller has the SKU but no bin, or only its “Default” location) or “not in 4Seller”. If no product can be looked up, or 4Seller cannot be read, the count shows how many boxes hold each product instead.</p>
     <p><b>No SKU, or the wrong one.</b> Some slips print no SKU, or one that 4Seller does not have. If the product’s name is on the approved match list (Chuku Keys page), the count shows the bin of the matching 4Seller SKU and marks it “no SKU on slip” or “SKU mismatch”. A slip SKU that 4Seller does have is always used as it is, and nothing is matched by guessing.</p>
+    <p><b>Bundles.</b> A bundle’s SKU on the bundle list (Chuku Keys page) shows the bin of every item in it, joined with a plus: “C-1-01 + C-1-02” means take from both. Bins with a comma between them hold the same product, so any one of them will do.</p>
     <p><b>Photos.</b> A product whose SKU has a photo in 4Seller or in the Lark SKU table is underlined in the product count. Click it to see the photo; click anywhere else to close it; hold ⌘ or Ctrl while clicking to keep several open. A product whose slip printed no SKU opens a QR code to scan instead, also when the count shows boxes. The count can be ordered by shelf location in place of most units first, on screen and on the printed count page: shelves in order (B-1-01, B-1-03, B-2-01 ...), then the products with no shelf to show. The 4Seller photo is shown when there is one, otherwise the Lark photo. Photos are loaded as soon as the PDF is read, so a click shows them at once: 4Seller photos from 4Seller's image server, Lark photos from a copy in this site's own storage. Shelf locations come from 4Seller only.</p>
     <p><b>An old count page</b> at the front of a PDF you already sorted is left out, and a fresh one is made.</p>
     <p>Every slip’s own item total is compared with the rows read from it. A box where they differ is flagged, never dropped.</p>
@@ -443,7 +444,7 @@ td.user{font-family:var(--mono);font-size:13px}
     for (const c of counts) {
       const tr = document.createElement('tr');
       const locCell = showLoc
-        ? `<td class="num" style="white-space:normal">${locOf(c).map(l => `<span style="white-space:nowrap">${esc(l)}</span>`).join(', ') || `<span style="color:var(--muted)">${whyNoLoc(c)}</span>`}${matchOf(c) ? `<span class="how2">${esc(matchTag(c))}${c.skus.length ? ': slip ' + esc(c.skus.join(', ')) + ', 4Seller ' : ' · '}${esc(matchOf(c).sku)}</span>` : ''}</td>`
+        ? `<td class="num" style="white-space:normal">${locText(c).map(l => `<span style="white-space:nowrap">${esc(l)}</span>`).join(' ') || `<span style="color:var(--muted)">${whyNoLoc(c)}</span>`}${matchOf(c) ? `<span class="how2">${esc(matchTag(c))}${c.skus.length ? ': slip ' + esc(c.skus.join(', ')) + ', 4Seller ' : ' · '}${esc(matchOf(c).sku)}</span>` : ''}</td>`
         : `<td class="num">${c.boxes}</td>`;
       tr.innerHTML = `<td class="num">${c.units}</td><td></td>${locCell}`;
       const cell = tr.children[1];
@@ -483,7 +484,7 @@ td.user{font-family:var(--mono);font-size:13px}
   // If no slip has a SKU, or 4Seller cannot be read, the count page keeps its Boxes column and says why.
   // The same answer has the link of each 4Seller photo. Which products have a photo in the Lark SKU table is asked apart (chuku-lark).
   const skuKey = v => String(v || '').toUpperCase().replace(/[^A-Z0-9]/g, '');   // TOY-BK0141-A and TOY-BK-0141-A are the same SKU
-  const noLoc = (status, note) => ({ status, map: new Map(), known: new Set(), photo: new Set(), shot: new Map(), match: new Map(), absent: new Set(), note: note || '' });
+  const noLoc = (status, note) => ({ status, map: new Map(), known: new Set(), photo: new Set(), shot: new Map(), match: new Map(), absent: new Set(), bundle: new Map(), note: note || '' });
   let loc = noLoc('off');                       // off | loading | ok | error
   let locPromise = Promise.resolve();
   let replaced = () => {}, replacedP = new Promise(() => {});   // replacedP resolves when a newer PDF takes this one's place
@@ -491,23 +492,39 @@ td.user{font-family:var(--mono);font-size:13px}
   const nameSent = v => String(v).slice(0, 200);     // a product name as it is sent to, and answered by, the lookup
   // locations: { sku: [shelf, ...] }, known: skus that exist in 4Seller, matches: { product name: { sku, bins } } from the
   // approved match list, absent: product names a person marked as not in 4Seller, withPhoto: skus with a photo in Lark,
-  // shots: { sku: link of its 4Seller photo }
-  function setLocations(locations, known, withPhoto, matches, absent, shots) {
+  // shots: { sku: link of its 4Seller photo }, bundles: { bundle sku: [{ sku, qty, bins }, ...] } the items in each bundle.
+  // A bundle with an item that has no shelf is in bundles and known, but has no entry in locations.
+  function setLocations(locations, known, withPhoto, matches, absent, shots, bundles) {
     const map = new Map();
     for (const [k, list] of Object.entries(locations || {})) { const v = (Array.isArray(list) ? list : [list]).map(x => String(x).trim()).filter(Boolean); if (v.length) map.set(skuKey(k), v); }
     loc = { status: 'ok', map, known: new Set([...(known || []), ...Object.keys(locations || {})].map(skuKey)), photo: new Set((withPhoto || []).map(skuKey)), note: '',
       shot: new Map(Object.entries(shots || {}).filter(([, u]) => /^https:\/\//.test(u)).map(([k, u]) => [skuKey(k), u])),
       match: new Map(Object.entries(matches || {}).filter(([, m]) => m && m.sku).map(([k, m]) => [k, { sku: String(m.sku), bins: (Array.isArray(m.bins) ? m.bins : []).map(x => String(x).trim()).filter(Boolean) }])),
-      absent: new Set(absent || []) };
+      absent: new Set(absent || []),
+      bundle: new Map(Object.entries(bundles || {}).filter(([, l]) => Array.isArray(l) && l.length).map(([k, l]) => [skuKey(k), l.map(p => ({ sku: String(p.sku), bins: (Array.isArray(p.bins) ? p.bins : []).map(x => String(x).trim()).filter(Boolean) }))])) };
   }
   // The approved match of a product, used only when 4Seller has none of the SKUs its slips printed.
   const matchOf = c => (c.skus || []).some(k => loc.known.has(skuKey(k))) ? null : loc.match.get(nameSent(c.product)) || null;
   const matchTag = c => !matchOf(c) ? '' : (c.skus || []).length ? 'SKU mismatch' : 'no SKU on slip';
-  const locOf = c => {
-    const out = [], m = matchOf(c);
-    for (const l of m ? m.bins : (c.skus || []).flatMap(k => loc.map.get(skuKey(k)) || [])) if (!out.includes(l)) out.push(l);
-    return out;
-  };
+  // Where a product is: a list of choices, each a list of stops. One shelf is a choice with one stop; a bundle is one
+  // choice with a stop for every item in it, in shelf order. A stop with no shelf (''): that item has no bin in 4Seller.
+  function placesOf(c) {
+    const m = matchOf(c), out = [];
+    for (const k of m ? [m.sku] : c.skus || []) {
+      const items = loc.bundle.get(skuKey(k));
+      const stops = items && [...new Set(items.slice().sort((a, b) => !a.bins.length - !b.bins.length || cmpShelf(a.bins[0] || '', b.bins[0] || '')).map(p => p.bins.join(' or ')))];
+      const add = stops && stops.length > 1 ? [stops] : (items ? items[0].bins : m ? m.bins : loc.map.get(skuKey(k)) || []).map(l => [l]);   // all from one place: like any product
+      for (const a of add) if (!out.some(o => o.join('+') === a.join('+'))) out.push(a);
+    }
+    return out.filter(a => a.some(Boolean));
+  }
+  const locOf = c => [...new Set(placesOf(c).flat().filter(Boolean).flatMap(l => l.split(' or ')))];
+  // The same as text, in pieces that stay whole when a line breaks: "D-1-01," "D-2-01" for any one of them,
+  // "C-1-01 +" "C-1-02" for a bundle, where every one is needed.
+  const locText = c => placesOf(c).flatMap((a, i, all) => a.flatMap((l, j) =>
+    ((l || 'no shelf') + (j < a.length - 1 ? ' +' : i < all.length - 1 ? ',' : '')).split(/(?<= or) /)));
+  // The SKUs to name when a SKU has no shelf: itself, or the items of the bundle that have none.
+  const lacking = k => { const items = loc.bundle.get(skuKey(k)); return items ? items.filter(p => !p.bins.length).map(p => p.sku) : [k]; };
   // Why a product has no shelf to show: the slip printed no SKU, 4Seller does not have that SKU, or has it with no bin.
   const whyNoLoc = c => matchOf(c) || (c.skus || []).some(k => loc.known.has(skuKey(k))) ? 'no shelf'
     : (c.skus || []).length || loc.absent.has(nameSent(c.product)) ? 'not in 4Seller' : 'no SKU';
@@ -564,7 +581,7 @@ td.user{font-family:var(--mono);font-size:13px}
       const b = await chukuAsk('chuku-4seller', { action: 'locations', skus, products });
       next = () => {
         // The server checks 500 SKUs at most. Past that it is not sure that 4Seller lacks a slip's SKU, so no matches then.
-        setLocations(b.locations, b.known, [], skus.length > 500 ? {} : b.matches, b.absent, b.photos); loc.asOf = Date.parse(b.as_of) || 0;
+        setLocations(b.locations, b.known, [], skus.length > 500 ? {} : b.matches, b.absent, b.photos, b.bundles); loc.asOf = Date.parse(b.as_of) || 0;
         if (!skus.length && !loc.match.size) loc = noLoc('off');      // nothing on these slips could be looked up: the count keeps its boxes
       };
     }
@@ -730,7 +747,7 @@ td.user{font-family:var(--mono);font-size:13px}
       // Products whose bin came from the approved match list, and the slip SKUs that stays true for.
       const counts = productCounts(state.order || state.shipments), matched = counts.filter(c => matchOf(c));
       const fixed = new Set(matched.flatMap(c => c.skus.map(skuKey))); for (const c of counts) if (!matchOf(c)) for (const k of c.skus) fixed.delete(skuKey(k));
-      const noShelf = [...new Set([...all.filter(k => loc.known.has(k) && !loc.map.has(k)).map(k => skus.get(k)), ...matched.filter(c => !matchOf(c).bins.length).map(c => matchOf(c).sku)])];
+      const noShelf = [...new Set([...all.filter(k => loc.known.has(k) && !loc.map.has(k)).flatMap(k => lacking(skus.get(k))), ...matched.filter(c => !matchOf(c).bins.length).flatMap(c => lacking(matchOf(c).sku))])];
       const wrong = matched.filter(c => c.skus.length).length, none = matched.length - wrong, n = (v, one, many) => `${v} product${v === 1 ? ' ' + one : 's ' + many}`;
       const unknown = all.filter(k => !loc.known.has(k) && !fixed.has(k)).map(k => skus.get(k));
       // A list older than 10 minutes means 4Seller could not be read just now and the last good list is shown.
@@ -740,7 +757,7 @@ td.user{font-family:var(--mono);font-size:13px}
         (noShelf.length ? ` No bin entered yet: ${noShelf.join(', ')}.` : '') + (unknown.length ? ` Not in 4Seller: ${unknown.join(', ')}.` : '');
     } else el.textContent = '';
   }
-  window.labelSorterSetLocations = (locations, known, withPhoto, matches, absent, shots) => { setLocations(locations, known, withPhoto, matches, absent, shots); if (state) render(); };   // for testing
+  window.labelSorterSetLocations = (locations, known, withPhoto, matches, absent, shots, bundles) => { setLocations(locations, known, withPhoto, matches, absent, shots, bundles); if (state) render(); };   // for testing
 
   // ---------- page rendering (thumbnails + viewer) ----------
   const renderQueue = new Map();
@@ -887,12 +904,12 @@ td.user{font-family:var(--mono);font-size:13px}
     const packLoc = (list, maxW) => {            // "D-1-01, D-2-01," then the next line, as many per line as fit
       if (!list.length) return [];
       const lines = []; let cur = '';
-      list.map(safe).forEach((l, i, a) => { const t = cur ? cur + ', ' + l : l; if (!cur || bold.widthOfTextAtSize(t + (i < a.length - 1 ? ',' : ''), size) <= maxW) cur = t; else { lines.push(cur + ','); cur = l; } });
+      for (const l of list.map(safe)) { const t = cur ? cur + ' ' + l : l; if (!cur || bold.widthOfTextAtSize(t, size) <= maxW) cur = t; else { lines.push(cur); cur = l; } }
       lines.push(cur); return lines;
     };
     let colW = 28;
     if (showLoc) {
-      const widest = Math.max(0, ...counts.flatMap(c => packLoc(locOf(c), 66)).map(t => bold.widthOfTextAtSize(t, size)), ...counts.map(c => font.widthOfTextAtSize(matchTag(c), 6.5)));
+      const widest = Math.max(0, ...counts.flatMap(c => packLoc(locText(c), 66)).map(t => bold.widthOfTextAtSize(t, size)), ...counts.map(c => font.widthOfTextAtSize(matchTag(c), 6.5)));
       colW = Math.min(100, Math.max(48, Math.ceil(widest)));   // 48 fits the header and "not in 4Seller"
     }
     const colX = W - M - colW, prodW = W - M * 2 - 40 - colW - 6;
@@ -910,7 +927,7 @@ td.user{font-family:var(--mono);font-size:13px}
     newPage();
     for (const c of counts) {
       const lines = wrap(safe(c.product), prodW);
-      const right = showLoc ? packLoc(locOf(c), colW) : [String(c.boxes)];
+      const right = showLoc ? packLoc(locText(c), colW) : [String(c.boxes)];
       const why = showLoc && !right.length ? whyNoLoc(c) : '';   // "no SKU", "no shelf" or "not in 4Seller", in grey
       const tag = showLoc ? matchTag(c) : '';    // the bin came from the match list: "no SKU on slip" or "SKU mismatch", under it
       const rowsN = Math.max(lines.length, Math.max(right.length, 1) + (tag ? 1 : 0));

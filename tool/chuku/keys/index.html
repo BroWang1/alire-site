@@ -16,7 +16,7 @@
 @media (prefers-color-scheme: dark){ :root:not([data-theme="light"]){
   --bg:#121821; --panel:#1a222d; --fg:#e7ecf1; --muted:#97a5b4; --line:#2b3643; --line-strong:#43515f;
   --accent:#4fb6bb; --accent-ink:#0b1a1b; --accent-soft:#15353a; --good:#5fc48a; --good-soft:#15301f; --warn:#e3a84a; --warn-soft:#3a2d12; --bad:#f28b82; --bad-soft:#3d1c19; color-scheme:dark } }
-*{box-sizing:border-box} html,body{margin:0}
+*{box-sizing:border-box} html,body{margin:0} [hidden]{display:none!important}
 body{background:var(--bg);color:var(--fg);font-family:var(--sans);font-size:15px;line-height:1.45;padding-block:24px 48px;padding-inline:max(16px,calc(50% - 520px))}
 h1{font-size:24px;font-weight:600;margin:0} h2{font-size:13px;font-weight:600;margin:0;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
 h3{font-size:17px;font-weight:600;margin:0}
@@ -82,6 +82,22 @@ table.fs{border-collapse:collapse;width:100%;font-size:14px} table.fs th,table.f
       <p class="msg" id="mMsg"></p>
       <div id="mOut" class="stack"></div>
       <datalist id="mSkus"></datalist>
+    </section>
+
+    <section class="panel stack" id="bBox" hidden>
+      <div class="row"><h2 class="grow">Bundles (one SKU, several items)</h2><button class="btn" id="bLoad">Show bundles</button></div>
+      <p class="muted">4Seller's connection leaves bundles out, so they are listed here. The label sorter then shows the bin of every item in the bundle. Bins are always read from 4Seller. When you make or change a bundle in 4Seller, do the same here.</p>
+      <p class="msg" id="bMsg"></p>
+      <div id="bOut"></div>
+      <form id="bForm" class="stack" hidden>
+        <h3 id="bTitle">Add a bundle</h3>
+        <div class="grid">
+          <div class="field"><span>Bundle SKU, as in 4Seller</span><input id="bSku" class="mono" maxlength="60" autocomplete="off" aria-label="Bundle SKU"></div>
+          <div class="field"><span>Name (optional)</span><input id="bName" maxlength="300" autocomplete="off" aria-label="Bundle name"></div>
+        </div>
+        <table class="fs"><thead><tr><th>Item SKU</th><th>How many</th><th>In 4Seller this is</th><th></th></tr></thead><tbody id="bParts"></tbody></table>
+        <div class="row"><button type="button" class="btn" id="bMore">Add another item</button><button class="btn primary" id="bSave">Save bundle</button><button type="button" class="btn" id="bCancel" hidden>Cancel</button></div>
+      </form>
     </section>
 
     <section class="stack" id="keys"><p class="muted">Loading…</p></section>
@@ -253,7 +269,7 @@ table.fs{border-collapse:collapse;width:100%;font-size:14px} table.fs th,table.f
     $('fsConnect').hidden = on; $('fsConnect').textContent = again ? 'Connect 4Seller again' : 'Connect 4Seller';
     $('fsSample').hidden = !on; $('fsDisconnect').hidden = !on && !again;
     if (!on) { $('fsOut').innerHTML = ''; fsRows = []; }
-    $('mBox').hidden = !on; if (!on) { $('mOut').innerHTML = ''; mData = null; }
+    $('mBox').hidden = $('bBox').hidden = !on; if (!on) { $('mOut').innerHTML = ''; mData = null; $('bOut').innerHTML = ''; $('bForm').hidden = true; bData = null; }
     delete $('fsDisconnect').dataset.sure; $('fsDisconnect').textContent = 'Disconnect';     // an unanswered "are you sure" does not stay armed
   }
   async function fsLoad() {
@@ -350,10 +366,12 @@ table.fs{border-collapse:collapse;width:100%;font-size:14px} table.fs th,table.f
   // ---------- product matches ----------
   // "This product name on a Whatnot slip is this SKU in 4Seller." Suggested rows and products from recent slips wait
   // here until a person approves them; the label sorter uses approved rows only.
-  let mData = null, mInv = new Map();           // the last answer; SKU key -> { sku, product, bins }
+  let mData = null, mInv = new Map(), mInvError = null;   // the last answer; SKU key -> { sku, product, bins, parts? }
   const mKey = v => String(v ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
   const mSay = (t, cls) => { $('mMsg').textContent = t; $('mMsg').className = 'msg ' + (cls || ''); };
-  const mWhat = sku => { const r = mInv.get(mKey(sku)); return r ? { ok: true, text: `${r.product || '(no name)'} · ${r.bins.length ? r.bins.join(', ') : 'no bin'}` } : { ok: false, text: String(sku || '').trim() ? (mData.inventory_error ? '4Seller could not be read' : 'not a SKU in 4Seller') : '' }; };
+  // A product's bins; for a bundle the bins of each item, joined as the label sorter does.
+  const mBins = r => r.parts ? r.parts.map(p => p.bins.join(' or ') || 'no bin').join(' + ') : r.bins.join(', ') || 'no bin';
+  const mWhat = sku => { const r = mInv.get(mKey(sku)); return r ? { ok: true, bundle: !!r.parts, text: `${r.parts ? 'Bundle: ' : ''}${r.product || '(no name)'} · ${mBins(r)}` } : { ok: false, text: String(sku || '').trim() ? (mInvError ? '4Seller could not be read' : 'not a SKU in 4Seller') : '' }; };
   function mRender() {
     const byName = (a, b) => a.product.localeCompare(b.product);
     const sug = mData.matches.filter(m => m.status === 'suggested'), done = mData.matches.filter(m => m.status !== 'suggested').sort(byName);
@@ -375,11 +393,16 @@ table.fs{border-collapse:collapse;width:100%;font-size:14px} table.fs th,table.f
   }
   const mTicked = () => [...document.querySelectorAll('#mOut tr[data-product]')].filter(tr => tr.querySelector('.mTick').checked);
   function mCount() { const b = $('mApprove'); if (b) { const n = mTicked().length; b.disabled = !n; b.textContent = n ? `Approve ${n} ticked` : 'Approve ticked'; } }
+  // 4Seller's products and the bundles, as both boxes use them: to say what a SKU is, and to choose from.
+  function setInv(r) {
+    if (r.inventory_error && mInv.size) return;       // 4Seller could not be read just now: the list from a moment ago still helps
+    mInv = new Map(r.inventory.map(x => [mKey(x.sku), x])); mInvError = r.inventory_error;
+    $('mSkus').innerHTML = r.inventory.map(x => `<option value="${esc(x.sku)}">${esc(x.product)} · ${esc(mBins(x))}</option>`).join('');
+  }
   async function mRefresh(said) {
     const wasOpen = $('mDone') && $('mDone').open;
     mData = await fs({ action: 'matches' });
-    mInv = new Map(mData.inventory.map(r => [mKey(r.sku), r]));
-    $('mSkus').innerHTML = mData.inventory.map(r => `<option value="${esc(r.sku)}">${esc(r.product)}${r.bins.length ? ' · ' + esc(r.bins.join(', ')) : ''}</option>`).join('');
+    setInv(mData);
     mRender(); if (wasOpen && $('mDone')) $('mDone').open = true;
     mSay(said || '', said ? 'ok' : ''); $('mLoad').textContent = 'Refresh';
   }
@@ -411,6 +434,59 @@ table.fs{border-collapse:collapse;width:100%;font-size:14px} table.fs th,table.f
       mDo('Saving…', async () => { const r = await fs({ action: 'match_save', items }); return `${r.saved} approved. The label sorter uses them within a minute; drop the PDF again to see their bins.`; });
     } else if (btn.classList.contains('mNone')) mDo('Saving…', async () => { await fs({ action: 'match_save', items: [{ product: tr.dataset.product, sku: null }] }); return `Marked as not in 4Seller: ${tr.dataset.product}`; });
     else if (btn.classList.contains('mUndo')) mDo('Undoing…', async () => { await fs({ action: 'match_undo', keys: [tr.dataset.key] }); return 'Back in the waiting list. The label sorter stops using it until it is approved again.'; });
+  });
+
+  // ---------- bundles ----------
+  // "This bundle SKU is made of these 4Seller products." Kept by hand: 4Seller's connection does not give bundles.
+  let bData = null, bWas = null, bBusy = false;   // the list as last read; saved_at of the bundle being edited; one thing at a time
+  const bSay = (t, cls) => { $('bMsg').textContent = t; $('bMsg').className = 'msg ' + (cls || ''); };
+  // What an item is. A bundle cannot be an item of a bundle.
+  const bWhat = sku => { const t = mWhat(sku); return t.bundle ? { ok: false, text: 'this is a bundle; list its items instead' } : t; };
+  function bSayWhat(input) { const t = bWhat(input.value), td = input.closest('tr').querySelector('.bWhat'); td.textContent = t.text; td.className = 'bWhat' + (t.ok ? '' : ' err'); }
+  function bPart(p = { sku: '', qty: 1 }) {
+    const tr = document.createElement('tr'), t = bWhat(p.sku);
+    tr.innerHTML = `<td><input class="bItem mono" list="mSkus" maxlength="60" placeholder="type a SKU or name" aria-label="Item SKU" value="${esc(p.sku)}"></td><td><input class="bQty" type="number" min="1" max="99" step="1" aria-label="How many" value="${esc(p.qty)}" style="min-width:70px;width:70px"></td><td class="bWhat${t.ok ? '' : ' err'}">${esc(t.text)}</td><td><button type="button" class="btn bDrop">Remove</button></td>`;
+    $('bParts').append(tr);
+  }
+  function bEdit(b) {                           // fill the form with a bundle, or empty it
+    bWas = b ? b.saved_at : null; $('bTitle').textContent = b ? `Change ${b.sku}` : 'Add a bundle';
+    $('bSku').value = b ? b.sku : ''; $('bSku').readOnly = !!b; $('bName').value = b ? b.product : '';
+    $('bParts').innerHTML = ''; for (const p of b ? b.parts : [undefined, undefined]) bPart(p);
+    $('bCancel').hidden = !b;
+  }
+  function bRender() {
+    $('bOut').innerHTML = (bData.inventory_error ? `<p class="err">4Seller could not be read (${esc(bData.inventory_error)}), so names and bins may be missing or old here. Try again in a moment.</p>` : '') +
+      (bData.bundles.length ? `<div class="scroll"><table class="fs"><thead><tr><th>Bundle SKU</th><th>Name</th><th>Items in it</th><th></th></tr></thead><tbody>${bData.bundles.map(b =>
+        `<tr data-sku="${esc(b.sku)}"><td class="mono">${esc(b.sku)}</td><td>${esc(b.product)}</td><td>${b.parts.map(p => { const t = bWhat(p.sku); return `<div><span class="mono">${esc(p.qty)} × ${esc(p.sku)}</span> <small class="${t.ok ? 'muted' : 'err'}">${esc(t.text)}</small></div>`; }).join('')}</td><td><button class="btn bChange">Edit</button> <button class="btn danger bRemove">Remove</button></td></tr>`).join('')}</tbody></table></div>`
+        : '<p class="muted">No bundles yet.</p>');
+  }
+  async function bRefresh() { bData = await fs({ action: 'bundles' }); setInv(bData); bRender(); for (const i of document.querySelectorAll('#bParts .bItem')) bSayWhat(i); $('bForm').hidden = false; $('bLoad').textContent = 'Refresh'; }
+  async function bDo(doing, work) {             // work answers what to say when done; after it the list is read again
+    if (bBusy) return;
+    bBusy = true; $('bOut').inert = $('bForm').inert = true; $('bLoad').disabled = true; bSay(doing);
+    let said = null;
+    try { said = await work(); await bRefresh(); bSay(said, 'ok'); }
+    catch (e) { bSay(said ? `${said} The list could not be read again (${e.message}). Press Refresh.` : e.message, 'err'); }
+    bBusy = false; $('bOut').inert = $('bForm').inert = false; $('bLoad').disabled = false;
+  }
+  $('bLoad').addEventListener('click', () => bDo('Reading the bundle list and 4Seller…', async () => { if (!bData) bEdit(null); return ''; }));
+  $('bMore').addEventListener('click', () => { bPart(); $('bParts').lastElementChild.querySelector('.bItem').focus(); });
+  $('bCancel').addEventListener('click', () => { bEdit(null); bSay(''); });
+  $('bParts').addEventListener('input', e => { if (e.target.classList.contains('bItem')) bSayWhat(e.target); });
+  $('bParts').addEventListener('click', e => { if (e.target.closest('.bDrop')) { e.target.closest('tr').remove(); if (!$('bParts').children.length) bPart(); } });
+  $('bForm').addEventListener('submit', e => {
+    e.preventDefault();
+    const sku = $('bSku').value.trim(), parts = [...$('bParts').children].map(tr => ({ sku: tr.querySelector('.bItem').value.trim(), qty: Number(tr.querySelector('.bQty').value) })).filter(p => p.sku);
+    if (!sku) { bSay('Type the bundle SKU first.', 'err'); return; }
+    if (!parts.length) { bSay('Add at least one item.', 'err'); return; }
+    bDo('Saving…', async () => { await fs({ action: 'bundle_save', sku, product: $('bName').value.trim(), parts, was: bWas }); bEdit(null); return `${sku} saved. The label sorter uses it within a minute; drop the PDF again to see its bins.`; });
+  });
+  $('bOut').addEventListener('click', e => {
+    const btn = e.target.closest('button'); if (!btn) return;
+    const b = bData.bundles.find(x => x.sku === btn.closest('tr').dataset.sku); if (!b) return;
+    if (btn.classList.contains('bChange')) { bEdit(b); bSay(''); $('bForm').scrollIntoView({ block: 'nearest' }); return; }
+    if (btn.dataset.sure !== '1') { btn.dataset.sure = '1'; btn.textContent = 'Yes, remove'; bSay(`Take ${b.sku} off this list? Nothing changes in 4Seller; the label sorter stops showing its bins.`); return; }
+    bDo('Removing…', async () => { await fs({ action: 'bundle_remove', sku: b.sku }); if (bWas && $('bSku').value === b.sku) bEdit(null); return `${b.sku} removed.`; });
   });
 
   window.addEventListener('storage', e => { if (e.key === 'fsChanged') fsLoad(); });
