@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en" data-chuku-check="is_sku_helper">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>Missing SKUs</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+/* Opened from a button in a Lark message, mostly on a phone: one column, one card per product, big buttons. */
+:root{
+  --bg:#f2f4f6; --panel:#ffffff; --fg:#17202b; --muted:#5c6b7a; --line:#d3dae2; --line-strong:#aab5c1;
+  --accent:#0d6b70; --accent-ink:#ffffff; --accent-soft:#dff0f0; --good:#1f7a46; --warn:#9a5b00; --bad:#b3261e;
+  --sans:"IBM Plex Sans",-apple-system,"Segoe UI",Helvetica,Arial,sans-serif; --mono:"IBM Plex Mono",ui-monospace,Menlo,Consolas,monospace; color-scheme:light;
+}
+@media (prefers-color-scheme: dark){ :root:not([data-theme="light"]){
+  --bg:#121821; --panel:#1a222d; --fg:#e7ecf1; --muted:#97a5b4; --line:#2b3643; --line-strong:#43515f;
+  --accent:#4fb6bb; --accent-ink:#0b1a1b; --accent-soft:#15353a; --good:#5fc48a; --warn:#e3a84a; --bad:#f28b82; color-scheme:dark } }
+*{box-sizing:border-box} html,body{margin:0} [hidden]{display:none!important}
+body{background:var(--bg);color:var(--fg);font-family:var(--sans);font-size:16px;line-height:1.45;padding-block:20px 56px;padding-inline:max(14px,calc(50% - 360px))}
+h1{font-size:24px;font-weight:600;margin:0} h2{font-size:13px;font-weight:600;margin:12px 0 0;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+h3{font-size:16px;font-weight:600;margin:0;overflow-wrap:anywhere} p{margin:0} .muted{color:var(--muted)} .mono{font-family:var(--mono)} small{font-size:14px}
+.stack{display:flex;flex-direction:column;gap:12px} .row{display:flex;flex-wrap:wrap;gap:10px;align-items:center} .grow{flex:1 1 200px;min-width:0}
+.nav{gap:6px} .nav a{color:var(--fg);text-decoration:none;padding:8px 14px;border-radius:8px;border:1px solid var(--line-strong);background:var(--panel);font-weight:500;font-size:15px} .nav a.on{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;display:flex;flex-direction:column;gap:10px}
+.btn{appearance:none;border:1px solid var(--line-strong);background:var(--panel);color:var(--fg);font:inherit;font-weight:500;padding:10px 14px;min-height:44px;border-radius:8px;cursor:pointer}
+.btn:hover{border-color:var(--accent)} .btn.primary{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)} .btn:disabled{opacity:.5;cursor:default}
+input{font:inherit;padding:10px 12px;border:1px solid var(--line-strong);border-radius:8px;background:var(--panel);color:var(--fg);width:100%}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.bar{position:sticky;top:0;z-index:2;background:var(--bg);padding-block:8px;flex-wrap:nowrap} .msg{font-size:15px;min-height:1.4em} .err{color:var(--bad)} .ok{color:var(--good)} .warn{color:var(--warn)}
+.pick{display:flex;gap:10px;align-items:center;text-align:left;width:100%;border:1px solid var(--line);background:none;color:inherit;font:inherit;padding:8px;border-radius:8px;min-height:64px} button.pick{cursor:pointer} button.pick:hover{border-color:var(--accent)}
+.pick.on{border-color:var(--accent);background:var(--accent-soft)} .pick img,.pick .noimg{width:48px;height:48px;flex:none;border-radius:6px;border:1px solid var(--line);object-fit:cover;background:#fff} .pick .noimg{background:var(--bg)}
+.pick span{min-width:0;overflow-wrap:anywhere;font-size:15px}
+</style>
+</head>
+<body>
+<div class="stack">
+  <header class="stack" data-chuku-app>
+    <div class="row"><div class="grow"><h1>Missing SKUs</h1></div><span class="muted" id="whoEmail"></span><button class="btn" id="signOut">Sign out</button></div>
+    <nav class="nav row" id="nav" hidden><a href="/tool/chuku/data/">Data</a><a href="/tool/chuku/keys/">Keys</a><a class="on" href="/tool/chuku/skus/">SKUs</a><a href="/tool/chuku/order-management/">Orders</a><a href="/tool/chuku/pay/">Packer pay</a></nav>
+    <p class="muted">The packing slips print no SKU for these products, so the packer cannot see their bin. Pick the right 4Seller product for each one. Please also add the SKU to the product in Whatnot, so the next slip prints it.</p>
+  </header>
+  <div class="row bar" data-chuku-app><button class="btn" id="refresh">Refresh</button><span class="msg grow" id="msg" role="status"></span></div>
+  <main data-chuku-app class="stack" id="list"></main>
+</div>
+<script src="/tool/chuku-config.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.min.js"></script>
+<script src="/tool/chuku/gate.js"></script>
+<script>
+(() => {
+  'use strict';
+  const $ = id => document.getElementById(id);
+  const sb = window.ChukuGate && window.ChukuGate.sb; if (!sb) return;
+  const esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const say = (t, cls) => { $('msg').textContent = t; $('msg').className = 'msg ' + (cls || ''); };
+  const key = v => String(v ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const day = v => v ? new Date(v.slice(0, 10) + 'T12:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) : '';
+  async function call(body) {
+    const { data, error } = await sb.functions.invoke('chuku-4seller', { body });
+    if (error) { let why = error.message; try { const r = await error.context.json(); if (r && r.error) why = r.error; } catch {} throw new Error(why); }
+    if (data && data.error) throw new Error(data.error);
+    return data;
+  }
+
+  let items = [], inv = [], bySku = new Map();
+  const binText = x => x.parts ? x.parts.map(p => p.bins.join(' or ') || 'no bin').join(' + ') : x.bins.join(', ') || 'no bin yet';
+  const face = x => `${x.image ? `<img src="${esc(x.image)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : '<i class="noimg"></i>'}<span>${esc(x.product || '(no name)')}<br><small class="mono">${esc(x.sku)}</small> <small class="muted">Bin ${esc(binText(x))}</small></span>`;
+  const words = s => String(s).toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(w => w.length > 1);
+  // What fits the typed words; with nothing typed, the 4Seller products that share the most words with the slip's name.
+  function fits(product, typed) {
+    const t = words(typed);
+    if (t.length || typed.trim()) { const k = key(typed); return inv.filter(x => { const hay = (x.product + ' ' + x.sku).toLowerCase(); return (t.length && t.every(w => hay.includes(w))) || (k.length > 2 && key(x.sku).includes(k)); }); }
+    const own = new Set(words(product));
+    return inv.map(x => ({ x, n: new Set(words(x.product).filter(w => own.has(w) && w.length > 2)).size })).filter(o => o.n).sort((a, b) => b.n - a.n).map(o => o.x);
+  }
+
+  function draw(card) {
+    const e = items[card.dataset.i], guess = e.guess && bySku.get(key(e.guess));
+    const head = `<div><h3>${esc(e.title || e.product)}</h3><small class="muted">${e.units ? `${e.units} unit${e.units === 1 ? '' : 's'} on recent slips, newest ${esc(day(e.last_date))}` : 'From older slips'}</small></div>`;
+    if (e.saved !== undefined) {
+      const x = e.saved && bySku.get(key(e.saved));
+      card.innerHTML = head + `<p class="ok">${e.saved === null ? 'Saved: this one never has a SKU.' : 'Saved.'}</p>${x ? `<div class="pick">${face(x)}</div>` : e.saved ? `<p class="mono">${esc(e.saved)}</p>` : ''}${e.saved ? `<small class="muted">Now add <b class="mono">${esc(e.saved)}</b> to this product in Whatnot too.</small>` : ''}<div class="row"><button class="btn" data-do="undo">Undo</button></div>`;
+    } else if (guess && !e.open) {
+      card.innerHTML = head + `<small class="${/^check/i.test(e.note || '') ? 'warn' : 'muted'}">${/^check/i.test(e.note || '') ? 'Only a guess, please look closely:' : 'We think it is this one:'}</small><div class="pick">${face(guess)}</div><div class="row"><button class="btn primary" data-do="yes">Yes, that is it</button><button class="btn" data-do="open">No, pick another</button></div>`;
+    } else if (!e.open) card.innerHTML = head + '<div class="row"><button class="btn primary" data-do="open">Find its SKU</button></div>';
+    else {
+      card.innerHTML = head + `<input type="search" data-q placeholder="Type part of the name or SKU" aria-label="Search 4Seller for ${esc(e.product)}" autocomplete="off"><div class="stack" data-hits></div><div class="row"><button class="btn primary" data-do="save" disabled>Save</button><button class="btn" data-do="close">Cancel</button><button class="btn" data-do="none">Never has a SKU</button></div><small class="muted">Not in the list? Add it in 4Seller first, then press Refresh. "Never has a SKU" is for mystery picks and things without a place on the shelf.</small>`;
+      card.querySelector('[data-q]').value = e.typed || ''; hits(card);
+    }
+  }
+  function hits(card) {
+    const e = items[card.dataset.i], all = fits(e.product, e.typed || ''), chosen = e.chosen && bySku.get(key(e.chosen)), shown = all.slice(0, 8);
+    if (chosen && !shown.includes(chosen)) shown.unshift(chosen);
+    card.querySelector('[data-hits]').innerHTML = shown.map(x => `<button type="button" class="pick${chosen === x ? ' on' : ''}" aria-pressed="${chosen === x}" data-sku="${esc(x.sku)}">${face(x)}</button>`).join('') +
+      (all.length > 8 ? `<small class="muted">${all.length - 8} more. Type more letters to narrow it down.</small>` : !shown.length ? `<small class="muted">${(e.typed || '').trim() ? 'Nothing in 4Seller fits that.' : 'Type part of its name to search 4Seller.'}</small>` : '');
+    const b = card.querySelector('[data-do=save]'); b.disabled = !chosen; b.textContent = chosen ? `Save ${chosen.sku}` : 'Save';
+  }
+  function render(done) {
+    const card = (e, i) => `<section class="card" data-i="${i}"></section>`, part = (title, list) => list.length ? `<h2>${title}</h2>${list.map(e => card(e, items.indexOf(e))).join('')}` : '';
+    const open = items.filter(e => e.saved === undefined), guess = e => e.guess && bySku.has(key(e.guess));
+    const old = done.map(d => ({ product: d.product, units: 0, saved: d.sku, was: true })); items.push(...old);
+    $('list').innerHTML = (open.length ? part(`Need a SKU (${open.filter(e => !guess(e)).length})`, open.filter(e => !guess(e))) + part(`Only need a yes (${open.filter(guess).length})`, open.filter(guess)) : '<section class="card"><p>Nothing is missing. Every product on the recent slips has a SKU.</p></section>') + part('You answered in the last 7 days', old);
+    for (const c of document.querySelectorAll('.card[data-i]')) draw(c);
+  }
+
+  let busy = false;
+  async function work(doing, fn, card) {        // one thing at a time; card: where the keyboard goes back to
+    if (busy) return; busy = true; $('list').inert = true; $('refresh').disabled = true; say(doing);
+    try { say(await fn() || '', 'ok'); } catch (e) { say(e.message, 'err'); }
+    busy = false; $('list').inert = false; $('refresh').disabled = false;
+    if (card) card.querySelector('button').focus();
+  }
+  const load = () => work('Reading the list and 4Seller…', async () => {
+    const r = await call({ action: 'sku_list' });
+    $('nav').hidden = !r.owner; items = r.items; inv = r.inventory; bySku = new Map(inv.map(x => [key(x.sku), x]));
+    render(r.done);
+    if (r.inventory_error) throw new Error('4Seller could not be read just now, so there is nothing to pick from. Press Refresh in a moment.');
+  });
+  $('refresh').addEventListener('click', load);
+  $('signOut').addEventListener('click', () => window.ChukuGate.signOut());
+  $('list').addEventListener('input', ev => { if (!ev.target.matches('[data-q]')) return; const c = ev.target.closest('.card'); items[c.dataset.i].typed = ev.target.value; hits(c); });
+  $('list').addEventListener('click', ev => {
+    const c = ev.target.closest('.card[data-i]'), b = ev.target.closest('button'); if (!c || !b) return;
+    const e = items[c.dataset.i], act = b.dataset.do;
+    const save = sku => work('Saving…', async () => { await call({ action: 'sku_save', product: e.product, sku }); e.saved = sku; e.open = false; draw(c); return sku ? `Saved ${sku}. The label sorter shows its bin the next time the PDF is dropped.` : 'Saved.'; }, c);
+    if (b.dataset.sku) { e.chosen = b.dataset.sku; hits(c); c.querySelector('[data-do=save]').focus(); }
+    else if (act === 'open') { e.open = true; draw(c); c.querySelector('[data-q]').focus(); }
+    else if (act === 'close') { e.open = false; draw(c); c.querySelector('button').focus(); }
+    else if (act === 'yes') save(bySku.get(key(e.guess)).sku);
+    else if (act === 'save') save(bySku.get(key(e.chosen)).sku);
+    else if (act === 'none') save(null);
+    else if (act === 'undo') work('Undoing…', async () => { await call({ action: 'sku_undo', product: e.product }); delete e.saved; e.guess = null; e.chosen = null; e.typed = ''; e.open = false; draw(c); return 'Undone.'; }, c);
+  });
+  window.ChukuGate.ready(({ email }) => { $('whoEmail').textContent = email; load(); });
+})();
+</script>
+</body>
+</html>

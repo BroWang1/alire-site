@@ -49,7 +49,7 @@ table.fs{border-collapse:collapse;width:100%;font-size:14px} table.fs th,table.f
 <div class="stack">
   <header class="row" data-chuku-app>
     <div class="grow"><h1>Chuku Keys</h1><p class="muted">Shop tokens, daily label email, ignored buyers, 4Seller.</p></div>
-    <nav class="nav row"><a href="/tool/chuku/data/">Data</a><a class="on" href="/tool/chuku/keys/">Keys</a><a href="/tool/chuku/order-management/">Orders</a><a href="/tool/chuku/pay/">Packer pay</a></nav>
+    <nav class="nav row"><a href="/tool/chuku/data/">Data</a><a class="on" href="/tool/chuku/keys/">Keys</a><a href="/tool/chuku/skus/">SKUs</a><a href="/tool/chuku/order-management/">Orders</a><a href="/tool/chuku/pay/">Packer pay</a></nav>
     <div class="row"><span class="muted" id="whoEmail"></span><button class="btn" id="signOut">Sign out</button></div>
   </header>
 
@@ -82,6 +82,17 @@ table.fs{border-collapse:collapse;width:100%;font-size:14px} table.fs th,table.f
       <p class="msg" id="mMsg"></p>
       <div id="mOut" class="stack"></div>
       <datalist id="mSkus"></datalist>
+    </section>
+
+    <section class="panel stack" id="aBox">
+      <div class="row"><h2 class="grow">Missing SKU messages (Lark)</h2><span id="aPill"></span></div>
+      <p class="muted">When a dropped PDF has products with no SKU, a bot tells your Lark group, with a button to the <a href="/tool/chuku/skus/">Missing SKUs page</a>. It takes about 5 minutes from 11 AM to 7 PM Pacific, and up to 3 hours at other times. Every product is announced once, and once more if it is still missing 2 days later. Products Chuku already has a guess for are only counted. No customer details are sent.</p>
+      <p class="muted" id="aText"></p>
+      <form class="row" id="aForm" hidden><div class="field grow"><span>Link of the group's bot. In the Lark desktop app: group settings, Bots, Add bot, Custom bot, copy the webhook link.</span><input type="password" id="aUrl" autocomplete="off" placeholder="https://open.larksuite.com/open-apis/bot/v2/hook/…" aria-label="Lark bot link"></div><button class="btn primary">Connect and say hello</button></form>
+      <div class="row" id="aOn" hidden><button class="btn" id="aTest">Send a test message</button><button class="btn danger" id="aOff">Stop messages</button></div>
+      <p class="msg" id="aMsg" role="status"></p>
+      <div class="field"><span>People who may fill in SKUs. They sign in with this email and see only the Missing SKUs page: product names, SKUs, bins and photos.</span><div id="aPeople"></div></div>
+      <form class="row" id="aAdd"><input type="email" class="grow" id="aEmail" required placeholder="name@example.com" aria-label="Email of a person who may fill in SKUs"><button class="btn">Add person</button></form>
     </section>
 
     <section class="panel stack" id="bBox" hidden>
@@ -489,6 +500,32 @@ table.fs{border-collapse:collapse;width:100%;font-size:14px} table.fs th,table.f
     bDo('Removing…', async () => { await fs({ action: 'bundle_remove', sku: b.sku }); if (bWas && $('bSku').value === b.sku) bEdit(null); return `${b.sku} removed.`; });
   });
 
+  // ---------- missing SKU messages ----------
+  const aSay = (t, cls) => { $('aMsg').textContent = t; $('aMsg').className = 'msg ' + (cls || ''); };
+  async function aLoad() {
+    const s = await fs({ action: 'alert_status' }), on = !!s.hook_hint, n = s.next.length;
+    $('aPill').innerHTML = !on ? '<span class="pill warn">not connected</span>' : s.last_error ? '<span class="pill bad">problem</span>' : '<span class="pill good">on</span>';
+    $('aText').textContent = (on ? `Connected by ${s.connected_by || '?'} on ${fmtWhen(s.connected_at)} (link ends in ${s.hook_hint}). Last message ${s.last_sent_at ? fmtWhen(s.last_sent_at) + `, ${s.last_count} product${s.last_count === 1 ? '' : 's'}` : 'none yet'}.${s.last_error ? ` Last problem: ${s.last_error}. Chuku tries again by itself after half an hour.` : ''}` : 'No group is connected, so nothing is sent.') +
+      ` ${n ? `Next message: ${s.next.slice(0, 5).join('; ')}${n > 5 ? ` and ${n - 5} more` : ''}.` : 'No new product is waiting to be announced.'}${s.guessed ? ` ${s.guessed} more on recent slips only need${s.guessed === 1 ? 's' : ''} a yes.` : ''}`;
+    $('aForm').hidden = on; $('aOn').hidden = !on; delete $('aOff').dataset.sure; $('aOff').textContent = 'Stop messages';
+    $('aPeople').innerHTML = s.helpers.length ? s.helpers.map(h => `<div class="row"><span class="mono">${esc(h.email)}</span><button type="button" class="btn danger" data-email="${esc(h.email)}">Remove</button></div>`).join('') : '<p class="muted">Nobody yet. You and everyone with full Chuku access can always use it.</p>';
+  }
+  let aBusy = false;
+  async function aDo(doing, work) {
+    if (aBusy) return; aBusy = true; $('aBox').inert = true; aSay(doing);
+    try { const said = await work(); aSay(said, 'ok'); await aLoad(); } catch (e) { aSay(e.message, 'err'); }
+    aBusy = false; $('aBox').inert = false;
+  }
+  $('aForm').addEventListener('submit', e => { e.preventDefault(); const url = $('aUrl').value.trim(); if (!url) { aSay('Paste the link first.', 'err'); return; }
+    aDo('Saying hello in the group…', async () => { await fs({ action: 'alert_connect', url }); $('aUrl').value = ''; return 'Connected. A hello message is in the group.'; }); });
+  $('aTest').addEventListener('click', () => aDo('Sending…', async () => { await fs({ action: 'alert_test' }); return 'Sent. Look in the group.'; }));
+  $('aOff').addEventListener('click', () => {
+    if ($('aOff').dataset.sure !== '1') { $('aOff').dataset.sure = '1'; $('aOff').textContent = 'Yes, stop'; aSay('Forget the link and stop the messages? You can paste it again later.'); return; }
+    aDo('Stopping…', async () => { await fs({ action: 'alert_disconnect' }); return 'Stopped.'; });
+  });
+  $('aAdd').addEventListener('submit', e => { e.preventDefault(); const email = $('aEmail').value.trim(); aDo('Saving…', async () => { await fs({ action: 'helper_add', email }); $('aEmail').value = ''; return `${email} may fill in SKUs now.`; }); });
+  $('aPeople').addEventListener('click', e => { const b = e.target.closest('[data-email]'); if (b) aDo('Removing…', async () => { await fs({ action: 'helper_remove', email: b.dataset.email }); return `${b.dataset.email} removed.`; }); });
+
   window.addEventListener('storage', e => { if (e.key === 'fsChanged') fsLoad(); });
   // Coming back from 4Seller with the Back button restores the page as it was left: free the button again.
   window.addEventListener('pageshow', () => { $('fsConnect').disabled = false; if ($('fsMsg').textContent === 'Opening 4Seller…') fsSay(''); });
@@ -497,7 +534,7 @@ table.fs{border-collapse:collapse;width:100%;font-size:14px} table.fs th,table.f
     $('whoEmail').textContent = email; load();
     const back = window.__fsBack; window.__fsBack = null;
     if (back) await fsBack(back);
-    fsLoad();
+    fsLoad(); aLoad().catch(e => { $('aText').textContent = 'Could not read the Lark settings: ' + e.message; });
   });
 })();
 </script>

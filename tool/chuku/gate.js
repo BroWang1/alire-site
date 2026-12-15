@@ -6,6 +6,7 @@
 //   <script src="/tool/chuku-config.js"></script>
 //   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.min.js"></script>
 //   <script src="/tool/chuku/gate.js"></script>
+//   A page that more people may open than the allowed list names its own check: <html data-chuku-check="is_sku_helper">
 //   <script> ChukuGate.ready(({ sb, session, email }) => { /* page starts here */ }); </script>
 // Anything in the page with the attribute data-chuku-app stays hidden until the viewer is allowed.
 (() => {
@@ -35,6 +36,7 @@
       <input type="email" id="cgEmail" placeholder="you@example.com" autocomplete="email">
       <button id="cgSend">Send sign-in link</button>
       <p class="cg-msg" id="cgMsg"></p>
+      <button id="cgOther" hidden>Use another email</button>
     </div>`;
   const mount = () => document.body.appendChild(gate);
   if (document.body) mount(); else document.addEventListener('DOMContentLoaded', mount);
@@ -59,17 +61,17 @@
     msg(error ? 'Could not send: ' + error.message : 'Check your email and open the link on this device.', error ? 'cg-err' : 'cg-ok');
     $('cgSend').disabled = false;
   }
-  gate.addEventListener('click', e => { if (e.target.id === 'cgSend') sendLink(); });
+  gate.addEventListener('click', e => { if (e.target.id === 'cgSend') sendLink(); if (e.target.id === 'cgOther') sb.auth.signOut().finally(() => location.reload()); });
   gate.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.id === 'cgEmail') sendLink(); });
 
   async function start(session) {
     if (started) return; started = true;
-    const { data: allowed, error } = await sb.rpc('is_allowed');
+    const { data: allowed, error } = await sb.rpc(document.documentElement.dataset.chukuCheck || 'is_allowed');
     logEvent('signin', { allowed: !!allowed && !error, page: location.pathname });
     if (error || !allowed) {
       started = false;
       msg(`${session.user.email} is signed in but not on the allowed list. Ask the owner to add it.`, 'cg-err');
-      $('cgSend').hidden = true; $('cgEmail').hidden = true;
+      $('cgSend').hidden = true; $('cgEmail').hidden = true; $('cgOther').hidden = false;
       return;
     }
     ctx = { sb, session, email: session.user.email };

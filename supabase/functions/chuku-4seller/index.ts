@@ -25,7 +25,18 @@
 //       { action: "bundle_save", sku, product, parts: [{ sku, qty }], was }   add or change a bundle; was = saved_at of
 //                                               the version being changed, null for a new one
 //       { action: "bundle_remove", sku }        take a bundle off the list
+//       { action: "alert_status" }              the missing-SKU messages: connected group, last run, what is next, who may help
+//       { action: "alert_connect", url }        post a hello to a Lark group bot's link; when Lark takes it, keep the link (Vault)
+//       { action: "alert_test" }                post the hello again
+//       { action: "alert_disconnect" }          forget the link: no more messages
+//       { action: "helper_add" | "helper_remove", email }     who may use the Missing SKUs page and nothing else
 //       { action: "disconnect" }                forget the sign-in
+// Also for the people on the sku_helpers list (page /tool/chuku/skus):
+//       { action: "sku_list" }                  products whose slips print no SKU, and 4Seller's SKUs, names, bins and photos
+//       { action: "sku_save", product, sku }    the SKU of one of those products; null = it never has one
+//       { action: "sku_undo", product }         take back a decision this person made themselves
+// Called by the schedule, with the x-sync-key header:
+//       { action: "sku_alert_run" }             tell the Lark group about products not announced yet
 import { createClient } from "npm:@supabase/supabase-js@2";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
@@ -446,6 +457,153 @@ async function notInFourSeller(skus: string[], map: Map<string, string[]>): Prom
   return bad;
 }
 
+// Approve matches, or mark products as not in 4Seller (sku null). Used by the Keys page and the Missing SKUs page.
+async function saveMatches(given: { product?: unknown; sku?: unknown }[], email: string): Promise<{ product: string; sku: string | null }[]> {
+  const b = await bins(), bundles = await readBundles(), now = new Date().toISOString(), rows = new Map<string, { name_key: string; product: string; sku: string | null; status: string; note: null; decided_by: string; decided_at: string }>(), unknown: string[] = [];
+  for (const x of given) {
+    const product = String(x?.product ?? "").trim().slice(0, NAME_MAX), key = nameKey(product), sku = x?.sku == null ? null : String(x.sku).trim().slice(0, 60);
+    if (!key) throw new Fail(422, "a product name is missing");
+    if (sku !== null && !bundles.has(skuKey(sku)) && !b.map.has(skuKey(sku)) && !unknown.includes(sku)) unknown.push(sku);
+    rows.set(key, { name_key: key, product, sku, status: sku === null ? "none" : "approved", note: null, decided_by: email, decided_at: now });
+  }
+  const bad = await notInFourSeller(unknown, b.map);
+  if (bad.length) throw new Fail(422, "not a SKU in 4Seller: " + bad.join(", ") + ". Nothing was saved.");
+  if (!rows.size) throw new Fail(422, "nothing to save");
+  // A page opened before someone else decided must not undo that decision without a word.
+  const current = await readMatches(), taken = [...rows.values()].filter((r) => { const m = current.get(r.name_key); return !!m && m.status !== "suggested" && (m.status !== r.status || skuKey(m.sku) !== skuKey(r.sku)); });
+  if (taken.length) throw new Fail(409, "already decided: " + taken.map((r) => r.product).join("; ") + ". Press Refresh; to change one, undo it first. Nothing was saved.");
+  // Already decided the same way: left as it is, so it stays the decision of whoever made it.
+  const fresh = [...rows.values()].filter((r) => (current.get(r.name_key)?.status ?? "suggested") === "suggested");
+  const { error } = fresh.length ? await admin.from("sku_matches").upsert(fresh, { onConflict: "name_key" }) : { error: null };
+  if (error) throw new Fail(500, "could not save the matches: " + error.message);
+  matchMem = null;
+  return [...rows.values()].map((r) => ({ product: r.product, sku: r.sku }));
+}
+
+// ---------- products whose slips print no SKU: the Missing SKUs page and the Lark messages ----------
+const SKUS_PAGE = "https://alire.org/tool/chuku/skus/";
+const REMIND_MS = 2 * 86400_000;        // still missing after this long: said once more, then never again
+const RETRY_MS = 30 * 60_000;           // after Lark refused a message
+// product: the name on the slips (what the label sorter looks up); title: Whatnot's own name for it.
+type Missing = { name_key: string; product: string; title: string; units: number; last_date: string | null; guess: string | null; note: string | null };
+// A suggestion that was undone is no guess any more: someone said it was wrong.
+const guessOf = (m?: Match) => m?.sku && m.note !== "check: undone" ? { guess: m.sku, note: m.note } : { guess: null, note: null };
+// Products on recent slips of real Whatnot orders that print no SKU and that nobody has decided about. A name whose own
+// newest slips do print a SKU is left out: its listing has been put right.
+async function missingSkus(list: Map<string, Match>): Promise<Missing[]> {
+  const { data, error } = await admin.rpc("sku_slip_products", { p_days: 45 });
+  if (error) throw new Fail(500, "the missing-SKU list is not set up (run chuku/sku-alerts.sql): " + error.message);
+  const withSku = new Map<string, string>(), by = new Map<string, Missing>();
+  for (const r of data ?? []) if (r.sku && String(r.last_date) > (withSku.get(r.product) ?? "")) withSku.set(r.product, String(r.last_date));
+  for (const r of data ?? []) {
+    const product = String(r.product ?? "").slice(0, NAME_MAX), key = nameKey(product), date = String(r.last_date ?? "");
+    if (r.sku || !key || (withSku.get(r.product) ?? "") >= date || (list.get(key)?.status ?? "suggested") !== "suggested") continue;
+    const e = by.get(key) ?? { name_key: key, product, title: String(r.title ?? "").slice(0, NAME_MAX), units: 0, last_date: null, ...guessOf(list.get(key)) }; by.set(key, e);
+    e.units += Number(r.units) || 0; if (date > (e.last_date ?? "")) e.last_date = date;
+  }
+  return [...by.values()].sort((a, b) => b.units - a.units);
+}
+// For the page: the same, and the suggestions from older slips that still wait for a yes.
+async function missingForPage(list: Map<string, Match>): Promise<Missing[]> {
+  const out = await missingSkus(list), have = new Set(out.map((e) => e.name_key));
+  for (const m of list.values()) if (m.status === "suggested" && !m.slip_sku && !have.has(m.name_key)) out.push({ name_key: m.name_key, product: m.product, title: m.product, units: 0, last_date: null, ...guessOf(m) });
+  return out;
+}
+
+// The link of a Lark (or Feishu) group bot, and nothing else: the server must not be made to post anywhere else.
+const HOOK = /^https:\/\/open\.(?:larksuite\.com|feishu\.cn)\/open-apis\/bot\/v2\/hook\/[A-Za-z0-9-]{16,80}$/;
+// Product names go out as plain text, so a * or < in a name stays what it is. The title always has the word SKU in it
+// (the bot may be set to only take messages with that word).
+const card = (title: string, texts: string[], button: string) => ({ msg_type: "interactive", card: {
+  config: { wide_screen_mode: true }, header: { template: "orange", title: { tag: "plain_text", content: title } },
+  elements: [...texts.map((content) => ({ tag: "div", text: { tag: "plain_text", content } })),
+    { tag: "action", actions: [{ tag: "button", type: "primary", text: { tag: "plain_text", content: button }, url: SKUS_PAGE }] }] } });
+const hello = () => card("Missing SKU alerts are on", ["When packing slips have products with no SKU, a message with their names shows up in this chat. Press the button to fill them in."], "Open the list");
+// null = Lark took it. sure = Lark itself said no; otherwise it is not known whether the message arrived.
+async function post(url: string, message: unknown): Promise<null | { why: string; sure: boolean }> {
+  if (!HOOK.test(url)) return { why: "the saved Lark link is not usable", sure: true };
+  try {
+    const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json; charset=utf-8" }, body: JSON.stringify(message), redirect: "error", signal: AbortSignal.timeout(15000) });
+    const b: any = await r.json().catch(() => null);
+    if (r.ok && b?.code === 0) return null;
+    return { why: `Lark answered ${b?.code ?? r.status}: ${String(b?.msg ?? "no reason given").slice(0, 200)}`, sure: r.status < 500 || b?.code !== undefined };
+  } catch (e) { return { why: "Lark did not answer: " + String((e as any)?.name ?? "error"), sure: false }; }      // never the message: it can hold the link
+}
+async function hookUrl(): Promise<string> {
+  const { data, error } = await admin.rpc("sku_alert_hook_get");
+  if (error) throw new Fail(500, "could not read the vault: " + error.message);
+  if (!data) throw new Fail(409, "no Lark group is connected");
+  return String(data);
+}
+const setAlert = async (patch: Record<string, unknown>) => { const { error } = await admin.from("sku_alert_state").update(patch).eq("id", 1); if (error) throw new Fail(500, "could not save the alert state: " + error.message); };
+
+type Said = { name_key: string; product: string; times: number; first_sent_at: string; last_sent_at: string };
+// What the next message says: products never announced, and the ones due for their single reminder (9 AM-7 PM Pacific).
+async function nextAlert(): Promise<{ fresh: Missing[]; again: Missing[]; guessed: number; said: Map<string, Said> }> {
+  const all = await missingSkus(await readMatches()), by = new Map<string, Missing>(), said = new Map<string, Said>();
+  // One line per Whatnot title: from here on name_key is the title's key, as in sku_alerts.
+  for (const e of all) {
+    const key = nameKey(e.title); if (e.guess || !key) continue;
+    const o = by.get(key); if (!o) { by.set(key, { ...e, name_key: key }); continue; }
+    o.units += e.units; if ((e.last_date ?? "") > (o.last_date ?? "")) o.last_date = e.last_date;
+  }
+  const open = [...by.values()];
+  for (let from = 0; from < 20_000; from += 1000) {
+    const { data, error } = await admin.from("sku_alerts").select("name_key, product, times, first_sent_at, last_sent_at").order("name_key").range(from, from + 999);
+    if (error) throw new Fail(500, "the missing-SKU list is not set up (run chuku/sku-alerts.sql): " + error.message);
+    for (const r of data ?? []) said.set(r.name_key, r as Said);
+    if ((data ?? []).length < 1000) break;
+  }
+  const hour = Number(new Intl.DateTimeFormat("en-US", { timeZone: "America/Los_Angeles", hour: "numeric", hourCycle: "h23" }).format(new Date()));
+  const due = (e: Missing) => { const s = said.get(e.name_key); return !!s && s.times === 1 && Date.now() - Date.parse(s.last_sent_at) > REMIND_MS && hour >= 9 && hour < 19; };
+  return { fresh: open.filter((e) => !said.has(e.name_key)), again: open.filter(due), guessed: all.filter((e) => e.guess).length, said };
+}
+const LINES = 20;                       // names per part of a message; the page has them all
+function alertCard(fresh: Missing[], again: Missing[], guessed: number) {
+  const n = fresh.length || again.length, s = n === 1 ? "" : "s";
+  const day = (d: string | null) => d ? new Date(d + "T12:00:00Z").toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" }) : "";
+  const names = (l: Missing[]) => l.slice(0, LINES).map((e) => `\u2022 ${e.title.slice(0, 120)} (${e.units} unit${e.units === 1 ? "" : "s"}, ${day(e.last_date)})`).join("\n") + (l.length > LINES ? `\nand ${l.length - LINES} more` : "");
+  return card(fresh.length ? `${n} product${s} with no SKU on the packing slip` : `Reminder: ${n} product${s} still with no SKU`, [
+    ...(fresh.length ? [names(fresh)] : []),
+    ...(again.length ? [(fresh.length ? "Still missing from before:\n" : "") + names(again)] : []),
+    "The packer cannot see a bin for these. Please pick the right SKU, and add it to the product in Whatnot too, so the next slip prints it." + (guessed ? ` ${guessed} more only need${guessed === 1 ? "s" : ""} a yes: Chuku has a guess.` : ""),
+  ], "Add the SKUs");
+}
+async function runAlert(): Promise<Record<string, unknown>> {
+  const { data: mine, error } = await admin.rpc("sku_alert_claim");
+  if (error) throw new Fail(500, "the missing-SKU list is not set up (run chuku/sku-alerts.sql): " + error.message);
+  if (!mine) return { skipped: "no group connected, another run is going, or waiting after a problem" };
+  const now = new Date().toISOString(), done = (patch: Record<string, unknown>) => setAlert({ running_until: null, last_run_at: now, ...patch });
+  try {
+    const { fresh, again, guessed, said } = await nextAlert();
+    if (!fresh.length && !again.length) { await done({ next_try_at: null, last_error: null }); return { sent: 0 }; }
+    const url = await hookUrl();
+    // Written down before it is sent: if this run dies half way, nobody gets the same message every 5 minutes.
+    const rows = [...fresh, ...again].map((e) => { const s = said.get(e.name_key); return { name_key: e.name_key, product: e.title, times: (s?.times ?? 0) + 1, first_sent_at: s?.first_sent_at ?? now, last_sent_at: now }; });
+    const { error: saveError } = await admin.from("sku_alerts").upsert(rows, { onConflict: "name_key" });
+    if (saveError) throw new Fail(500, "could not note the announced products: " + saveError.message);
+    const bad = await post(url, alertCard(fresh, again, guessed));
+    if (bad) {
+      // Not in the chat: as if it was never tried, so it goes again in half an hour. When Lark just did not answer it may
+      // be in the chat after all, so that is tried only once more.
+      const { data: st } = await admin.from("sku_alert_state").select("unsure").eq("id", 1).maybeSingle(), unsure = bad.sure ? 0 : (Number(st?.unsure) || 0) + 1;
+      if (unsure < 2) {
+        const back = [fresh.length ? await admin.from("sku_alerts").delete().in("name_key", fresh.map((e) => e.name_key)) : null, again.length ? await admin.from("sku_alerts").upsert(again.map((e) => said.get(e.name_key)!), { onConflict: "name_key" }) : null];
+        for (const b of back) if (b?.error) throw new Fail(500, bad.why + "; and it could not be put back: " + b.error.message);
+      }
+      await setAlert({ unsure: unsure < 2 ? unsure : 0 });
+      throw new Fail(502, bad.why);
+    }
+    await done({ unsure: 0, next_try_at: null, last_error: null, last_sent_at: now, last_count: rows.length });
+    await note("sku_alert_sent", { fresh: fresh.length, again: again.length, products: rows.slice(0, 50).map((r) => r.product) });
+    return { sent: rows.length };
+  } catch (e) {
+    const why = String((e as any)?.message ?? e).slice(0, 300);
+    await done({ next_try_at: new Date(Date.now() + RETRY_MS).toISOString(), last_error: why }).catch(() => {});
+    return { error: why };
+  }
+}
+
 // The request text, or null when it is longer than any real question (the rest is read and thrown away:
 // answering before the whole request has arrived leaves the caller hanging).
 async function readBody(req: Request, max = 100_000): Promise<string | null> {
@@ -497,14 +655,22 @@ Deno.serve(async (req) => {
     }
   }
 
-  // Everything else: who is calling? Must be a signed-in user on the allowed list.
+  // The schedule: the key only the database and this server know.
+  if (action === "sku_alert_run") {
+    const { data } = await admin.from("chuku_settings").select("value").eq("key", "sync_key").maybeSingle();
+    if (!data?.value || req.headers.get("x-sync-key") !== data.value) return json(401, { error: "not for you" });
+    try { return json(200, { ok: true, ...(await runAlert()) }); } catch (e) { return json(500, { error: String((e as any)?.message ?? e).slice(0, 300) }); }
+  }
+
+  // Everything else: who is calling? Must be a signed-in user on the allowed list, or for the Missing SKUs page a helper.
   const auth = req.headers.get("Authorization") ?? "";
   const asUser = createClient(SUPABASE_URL, ANON_KEY, { global: { headers: { Authorization: auth } } });
   const { data: userData, error: userErr } = await asUser.auth.getUser();
   if (userErr || !userData?.user?.email) return json(401, { error: "sign in first" });
   const email = userData.user.email.toLowerCase();
   const { data: allowed } = await asUser.rpc("is_allowed");
-  if (!allowed) return json(403, { error: "not on the allowed list" });
+  const helper = !allowed && ["sku_list", "sku_save", "sku_undo"].includes(action) && !!(await asUser.rpc("is_sku_helper")).data;
+  if (!allowed && !helper) return json(403, { error: "not on the allowed list" });
 
   const log = (kind: string, detail: Record<string, unknown>) =>
     admin.from("events").insert({ kind, shop: null, email, detail, agent: req.headers.get("user-agent")?.slice(0, 200) ?? null }).then(() => {}, () => {});
@@ -640,25 +806,9 @@ Deno.serve(async (req) => {
     }
 
     if (action === "match_save") {
-      const given = Array.isArray(body.items) ? body.items.slice(0, 300) : [];
-      const b = await bins(), bundles = await readBundles(), now = new Date().toISOString(), rows = new Map<string, Record<string, unknown>>(), unknown: string[] = [];
-      for (const x of given as any[]) {
-        const product = String(x?.product ?? "").trim().slice(0, NAME_MAX), key = nameKey(product), sku = x?.sku == null ? null : String(x.sku).trim().slice(0, 60);
-        if (!key) return json(422, { error: "a product name is missing" });
-        if (sku !== null && !bundles.has(skuKey(sku)) && !b.map.has(skuKey(sku)) && !unknown.includes(sku)) unknown.push(sku);
-        rows.set(key, { name_key: key, product, sku, status: sku === null ? "none" : "approved", note: null, decided_by: email, decided_at: now });
-      }
-      const bad = await notInFourSeller(unknown, b.map);
-      if (bad.length) return json(422, { error: "not a SKU in 4Seller: " + bad.join(", ") + ". Nothing was saved." });
-      if (!rows.size) return json(422, { error: "nothing to save" });
-      // A page opened before someone else decided must not undo that decision without a word.
-      const current = await readMatches(), taken = [...rows.values()].filter((r) => { const m = current.get(String(r.name_key)); return !!m && m.status !== "suggested" && (m.status !== r.status || skuKey(m.sku) !== skuKey(r.sku)); });
-      if (taken.length) return json(409, { error: "already decided: " + taken.map((r) => r.product).join("; ") + ". Press Refresh; to change one, undo it first. Nothing was saved." });
-      const { error } = await admin.from("sku_matches").upsert([...rows.values()], { onConflict: "name_key" });
-      if (error) throw new Fail(500, "could not save the matches: " + error.message);
-      matchMem = null;
-      await log("sku_match_save", { count: rows.size, items: [...rows.values()].slice(0, 50).map((r) => ({ product: r.product, sku: r.sku })) });
-      return json(200, { ok: true, saved: rows.size });
+      const saved = await saveMatches(Array.isArray(body.items) ? body.items.slice(0, 300) : [], email);
+      await log("sku_match_save", { count: saved.length, items: saved.slice(0, 50) });
+      return json(200, { ok: true, saved: saved.length });
     }
 
     if (action === "match_undo") {
@@ -669,6 +819,74 @@ Deno.serve(async (req) => {
       matchMem = null;
       await log("sku_match_undo", { items: data ?? [] });
       return json(200, { ok: true, undone: (data ?? []).length });
+    }
+
+    if (action === "sku_list") {
+      const list = await readMatches(), items = await missingForPage(list), { inventory, inventory_error } = await inventoryNow(await readBundles());
+      const photo = await bins().then((b) => b.photo, () => new Map<string, string>()), since = new Date(Date.now() - 7 * 86400_000).toISOString();
+      return json(200, { ok: true, owner: !!allowed, items, inventory_error,
+        inventory: inventory.map((x) => ({ ...x, image: photo.get(skuKey(x.sku)) ?? null })),
+        done: [...list.values()].filter((m) => m.status !== "suggested" && !m.slip_sku && m.decided_by === email && (m.decided_at ?? "") > since).map((m) => ({ product: m.product, sku: m.sku, decided_at: m.decided_at })).sort((a, b) => String(b.decided_at).localeCompare(String(a.decided_at))) });
+    }
+
+    if (action === "sku_save") {
+      const product = String(body.product ?? "").trim().slice(0, NAME_MAX), key = nameKey(product), list = await readMatches();
+      if (body.sku !== null && !skuKey(body.sku)) return json(422, { error: "choose a SKU first" });
+      if ((list.get(key)?.status ?? "suggested") !== "suggested") { if (skuKey(list.get(key)!.sku) !== skuKey(body.sku)) return json(409, { error: "someone already answered this one. Press Refresh." }); return json(200, { ok: true, saved: { product, sku: list.get(key)!.sku } }); }
+      if (!(await missingForPage(list)).some((e) => e.name_key === key)) return json(409, { error: "this product is not on the list any more. Press Refresh." });
+      const [saved] = await saveMatches([{ product, sku: body.sku }], email);
+      await log("sku_fill", saved);
+      return json(200, { ok: true, saved });
+    }
+
+    if (action === "sku_undo") {
+      const { data, error } = await admin.from("sku_matches").update({ status: "suggested", note: "check: undone", decided_by: null, decided_at: null }).eq("name_key", nameKey(body.product)).eq("decided_by", email).neq("status", "suggested").select("product, sku");
+      if (error) throw new Fail(500, "could not undo: " + error.message);
+      if (!data?.length) return json(409, { error: "nothing to undo: it was already undone, or someone else answered it" });
+      matchMem = null;
+      await log("sku_fill_undo", { items: data });
+      return json(200, { ok: true });
+    }
+
+    if (action === "alert_status") {
+      const [{ data: st, error }, { data: helpers, error: helpersError }] = await Promise.all([
+        admin.from("sku_alert_state").select("hook_hint, connected_by, connected_at, next_try_at, last_run_at, last_sent_at, last_count, last_error").eq("id", 1).maybeSingle(),
+        admin.from("sku_helpers").select("email, added_by, added_at").order("email")]);
+      if (error || helpersError || !st) throw new Fail(500, "the missing-SKU list is not set up (run chuku/sku-alerts.sql)");
+      const { fresh, again, guessed } = await nextAlert();
+      return json(200, { ok: true, ...st, helpers, next: [...fresh, ...again].map((e) => e.title), guessed });
+    }
+
+    if (action === "alert_connect") {
+      const url = String(body.url ?? "").trim();
+      if (!HOOK.test(url)) return json(422, { error: "that is not a Lark group bot link. It starts with https://open.larksuite.com/open-apis/bot/v2/hook/" });
+      const bad = await post(url, hello());
+      if (bad) return json(502, { error: bad.why + ". The link was not saved." });
+      const { error } = await admin.rpc("sku_alert_hook_set", { p_url: url, p_email: email });
+      if (error) throw new Fail(500, "could not save the link: " + error.message);
+      await log("sku_alert_connect", { hint: url.slice(-4) });
+      return json(200, { ok: true });
+    }
+
+    if (action === "alert_test") {
+      const bad = await post(await hookUrl(), hello());
+      return bad ? json(502, { error: bad.why }) : json(200, { ok: true });
+    }
+
+    if (action === "alert_disconnect") {
+      const { error } = await admin.rpc("sku_alert_hook_set", { p_url: null, p_email: null });
+      if (error) throw new Fail(500, "could not forget the link: " + error.message);
+      await log("sku_alert_disconnect", {});
+      return json(200, { ok: true });
+    }
+
+    if (action === "helper_add" || action === "helper_remove") {
+      const who = String(body.email ?? "").trim().toLowerCase();
+      if (who.length > 200 || !/^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/.test(who)) return json(422, { error: "that is not an email address" });
+      const { error } = action === "helper_add" ? await admin.from("sku_helpers").upsert({ email: who, added_by: email }, { onConflict: "email", ignoreDuplicates: true }) : await admin.from("sku_helpers").delete().eq("email", who);
+      if (error) throw new Fail(500, "could not save the list of people: " + error.message);
+      await log("sku_" + action, { who });
+      return json(200, { ok: true });
     }
 
     if (action === "disconnect") {
