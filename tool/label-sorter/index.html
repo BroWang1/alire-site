@@ -62,7 +62,7 @@ table{border-collapse:collapse;width:100%;font-size:14px}
 th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top}
 th{font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);font-weight:600;background:var(--bg);position:sticky;top:0}
 td.num,th.num{text-align:right;font-family:var(--mono);font-variant-numeric:tabular-nums;white-space:nowrap}
-/* product count: a product with a photo in Lark is a button; its photo opens in a row right under it */
+/* product count: a product with a photo is a button; its photo opens in a row right under it */
 .pname{all:unset;cursor:pointer;text-decoration:underline dotted var(--accent);text-decoration-thickness:1.5px;text-underline-offset:3px}
 .pname:hover,.pname[aria-expanded="true"]{color:var(--accent);text-decoration-style:solid}
 .pname:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:3px}
@@ -175,7 +175,7 @@ td.user{font-family:var(--mono);font-size:13px}
     <p><b>Local pickup</b> slips, marked LOCAL PICKUP in their header, have no label. When included they sit together at the end and count in the product count; untick the option to leave them out of the PDF, the count and the index.</p>
     <p><b>Shelf locations.</b> When slip rows print a SKU under the order number, the product count shows the bin location for that SKU, read from the 4Seller inventory (the bins that hold stock; the list is re-read from 4Seller every 2 minutes at most). Where there is no shelf to show it says why: “no SKU” (the slip printed none), “no shelf” (4Seller has the SKU but no bin, or only its “Default” location) or “not in 4Seller”. If no product can be looked up, or 4Seller cannot be read, the count shows how many boxes hold each product instead.</p>
     <p><b>No SKU, or the wrong one.</b> Some slips print no SKU, or one that 4Seller does not have. If the product’s name is on the approved match list (Chuku Keys page), the count shows the bin of the matching 4Seller SKU and marks it “no SKU on slip” or “SKU mismatch”. A slip SKU that 4Seller does have is always used as it is, and nothing is matched by guessing.</p>
-    <p><b>Photos.</b> A product whose SKU has a photo in the Lark SKU table is underlined in the product count. Click it to see the photo; click anywhere else to close it; hold ⌘ or Ctrl while clicking to keep several open. A product whose slip printed no SKU opens a QR code to scan instead, also when the count shows boxes. The count can be ordered by shelf location in place of most units first, on screen and on the printed count page: shelves in order (B-1-01, B-1-03, B-2-01 ...), then the products with no shelf to show. Each photo is copied once from Lark into this site's own storage and loaded as soon as the PDF is read, so a click shows it at once. Photos still come from the Lark SKU table; shelf locations come from 4Seller.</p>
+    <p><b>Photos.</b> A product whose SKU has a photo in 4Seller or in the Lark SKU table is underlined in the product count. Click it to see the photo; click anywhere else to close it; hold ⌘ or Ctrl while clicking to keep several open. A product whose slip printed no SKU opens a QR code to scan instead, also when the count shows boxes. The count can be ordered by shelf location in place of most units first, on screen and on the printed count page: shelves in order (B-1-01, B-1-03, B-2-01 ...), then the products with no shelf to show. The 4Seller photo is shown when there is one, otherwise the Lark photo. Photos are loaded as soon as the PDF is read, so a click shows them at once: 4Seller photos from 4Seller's image server, Lark photos from a copy in this site's own storage. Shelf locations come from 4Seller only.</p>
     <p><b>An old count page</b> at the front of a PDF you already sorted is left out, and a fresh one is made.</p>
     <p>Every slip’s own item total is compared with the rows read from it. A box where they differ is flagged, never dropped.</p>
   </section>
@@ -479,22 +479,24 @@ td.user{font-family:var(--mono);font-size:13px}
 
   // ---------- shelf locations (4Seller, read through Chuku) ----------
   // Slips print "SKU TOY-XX-0000" under the order number. The count page shows the bin of each SKU, read from the
-  // 4Seller inventory through the chuku-4seller function (read only, bin codes only, no sign-in needed).
+  // 4Seller inventory through the chuku-4seller function (read only, bin codes and photo links only, no sign-in needed).
   // If no slip has a SKU, or 4Seller cannot be read, the count page keeps its Boxes column and says why.
-  // Which products have a photo is still asked from the Lark SKU table (chuku-lark), apart from the shelves.
+  // The same answer has the link of each 4Seller photo. Which products have a photo in the Lark SKU table is asked apart (chuku-lark).
   const skuKey = v => String(v || '').toUpperCase().replace(/[^A-Z0-9]/g, '');   // TOY-BK0141-A and TOY-BK-0141-A are the same SKU
-  const noLoc = (status, note) => ({ status, map: new Map(), known: new Set(), photo: new Set(), match: new Map(), absent: new Set(), note: note || '' });
+  const noLoc = (status, note) => ({ status, map: new Map(), known: new Set(), photo: new Set(), shot: new Map(), match: new Map(), absent: new Set(), note: note || '' });
   let loc = noLoc('off');                       // off | loading | ok | error
   let locPromise = Promise.resolve();
   let replaced = () => {}, replacedP = new Promise(() => {});   // replacedP resolves when a newer PDF takes this one's place
   let dropSeq = 0;                              // goes up with every PDF dropped; an answer for an older drop is ignored
   const nameSent = v => String(v).slice(0, 200);     // a product name as it is sent to, and answered by, the lookup
   // locations: { sku: [shelf, ...] }, known: skus that exist in 4Seller, matches: { product name: { sku, bins } } from the
-  // approved match list, absent: product names a person marked as not in 4Seller
-  function setLocations(locations, known, withPhoto, matches, absent) {
+  // approved match list, absent: product names a person marked as not in 4Seller, withPhoto: skus with a photo in Lark,
+  // shots: { sku: link of its 4Seller photo }
+  function setLocations(locations, known, withPhoto, matches, absent, shots) {
     const map = new Map();
     for (const [k, list] of Object.entries(locations || {})) { const v = (Array.isArray(list) ? list : [list]).map(x => String(x).trim()).filter(Boolean); if (v.length) map.set(skuKey(k), v); }
     loc = { status: 'ok', map, known: new Set([...(known || []), ...Object.keys(locations || {})].map(skuKey)), photo: new Set((withPhoto || []).map(skuKey)), note: '',
+      shot: new Map(Object.entries(shots || {}).filter(([, u]) => /^https:\/\//.test(u)).map(([k, u]) => [skuKey(k), u])),
       match: new Map(Object.entries(matches || {}).filter(([, m]) => m && m.sku).map(([k, m]) => [k, { sku: String(m.sku), bins: (Array.isArray(m.bins) ? m.bins : []).map(x => String(x).trim()).filter(Boolean) }])),
       absent: new Set(absent || []) };
   }
@@ -562,7 +564,7 @@ td.user{font-family:var(--mono);font-size:13px}
       const b = await chukuAsk('chuku-4seller', { action: 'locations', skus, products });
       next = () => {
         // The server checks 500 SKUs at most. Past that it is not sure that 4Seller lacks a slip's SKU, so no matches then.
-        setLocations(b.locations, b.known, [], skus.length > 500 ? {} : b.matches, b.absent); loc.asOf = Date.parse(b.as_of) || 0;
+        setLocations(b.locations, b.known, [], skus.length > 500 ? {} : b.matches, b.absent, b.photos); loc.asOf = Date.parse(b.as_of) || 0;
         if (!skus.length && !loc.match.size) loc = noLoc('off');      // nothing on these slips could be looked up: the count keeps its boxes
       };
     }
@@ -571,6 +573,10 @@ td.user{font-family:var(--mono);font-size:13px}
     next();
     if (seq === dropSeq) render(); else showLocNote();   // a later drop is being read or could not be read: keep the answer, do not re-show results
     const mine = loc;
+    if (seq === dropSeq) {                      // the 4Seller photos are fetched now; the Lark ones follow when Lark has answered
+      const links = new Set(productCounts(state.shipments).flatMap(photoSources).map(x => x.shot).filter(Boolean));
+      for (const u of links) preloaded.push(shotImg(u));
+    }
     const gotPhotos = withPhoto => {            // the photo list usually comes a moment after the shelves; photos show even when the shelves could not be read
       if (state !== forState || loc !== mine || !withPhoto.length) return;
       for (const k of withPhoto) loc.photo.add(skuKey(k));
@@ -584,14 +590,29 @@ td.user{font-family:var(--mono);font-size:13px}
     askWithPhoto([...new Set([...loc.match.values()].map(m => m.sku))].filter(k => !asked.has(skuKey(k)))).then(gotPhotos);
   }
 
-  // ---------- product photos (Lark, read through Chuku) ----------
-  // A product whose SKU has a photo in Lark is a button in the count list. A click opens its photo in a row under it
+  // ---------- product photos (4Seller first, Lark for the rest) ----------
+  // loc.shot has the links of the 4Seller photos, loc.photo the SKUs with a photo in Lark. The 4Seller photo is shown;
+  // Lark's when 4Seller has none, or when the 4Seller one does not load.
+  // A product whose SKU has a photo is a button in the count list. A click opens its photo in a row under it
   // and closes any other; a click anywhere else closes them all; a click with Cmd, Ctrl or Shift held keeps the others.
   const openPhotos = new Set();                 // product names whose photo row is open
-  const photoCache = new Map();                 // SKU -> { at, p: promise of [{ name, url }] }
-  // The SKUs to show photos of: the matched 4Seller SKU when it has one, otherwise what the slips printed.
-  const photoSkus = c => { const m = matchOf(c); return m && loc.photo.has(skuKey(m.sku)) ? [m.sku] : (c.skus || []).filter(k => loc.photo.has(skuKey(k))); };
-  const hasPhoto = c => photoSkus(c).length > 0;
+  const photoCache = new Map();                 // SKU -> { at, p: promise of [{ name, url }] }, Lark photos only
+  // The SKUs to show Lark photos of: the matched 4Seller SKU when it has one, otherwise what the slips printed.
+  const larkSkus = c => { const m = matchOf(c); return m && loc.photo.has(skuKey(m.sku)) ? [m.sku] : (c.skus || []).filter(k => loc.photo.has(skuKey(k))); };
+  // What to show for a product: one entry per photo, { shot: 4Seller link or '', lark: SKUs to show from Lark instead }.
+  function photoSources(c) {
+    const m = matchOf(c), own = m && loc.shot.get(skuKey(m.sku));
+    if (own) return [{ shot: own, lark: larkSkus(c) }];
+    const by = new Map();
+    for (const k of m ? larkSkus(c) : c.skus || []) {
+      const shot = loc.shot.get(skuKey(k)) || '', lark = loc.photo.has(skuKey(k)), id = shot || skuKey(k); if (!shot && !lark) continue;
+      const e = by.get(id) || { shot, lark: [] }; by.set(id, e);
+      if (lark && !e.lark.some(x => skuKey(x) === skuKey(k))) e.lark.push(k);
+    }
+    return [...by.values()];
+  }
+  const hasPhoto = c => photoSources(c).length > 0;
+  const shotImg = u => { const im = new Image(); im.decoding = 'async'; im.referrerPolicy = 'no-referrer'; im.src = u; return im; };
   // A QR code to scan, shown under a product that has no shelf to show, by the reason. "no SKU" is known from the slip
   // alone, so its code shows whatever the shelf lookup did; reasons that need 4Seller's answer wait for it.
   const QR_CODES = {
@@ -626,8 +647,7 @@ td.user{font-family:var(--mono);font-size:13px}
       return entry.p;
     });
   }
-  function photosFor(c) {
-    const skus = []; for (const k of photoSkus(c)) if (!skus.some(x => skuKey(x) === skuKey(k))) skus.push(k);
+  function larkPhotos(skus) {
     const need = skus.filter(k => !photoFresh(k, PHOTO_KEEP));
     if (need.length) askPhotos(need);
     return Promise.all(skus.map(k => photoCache.get(skuKey(k)).p)).then(lists => {
@@ -635,10 +655,10 @@ td.user{font-family:var(--mono);font-size:13px}
     });
   }
   // Right after the shelves are read, the photos of this PDF's products are fetched in the background (8 SKUs per
-  // question), so a click shows the photo at once. The photos themselves come from the site's own storage.
+  // question), so a click shows the photo at once, also when a 4Seller photo does not load. They come from the site's own storage.
   const preloaded = [];
   async function preloadPhotos(seq) {
-    const skus = []; for (const c of productCounts(state.shipments)) for (const k of photoSkus(c)) if (!photoFresh(k, PHOTO_TTL) && !skus.some(x => skuKey(x) === skuKey(k))) skus.push(k);
+    const skus = []; for (const c of productCounts(state.shipments)) for (const k of larkSkus(c)) if (!photoFresh(k, PHOTO_TTL) && !skus.some(x => skuKey(x) === skuKey(k))) skus.push(k);
     for (let i = 0; i < skus.length; i += 8) {
       if (seq !== dropSeq) return;              // a newer PDF was dropped
       const part = skus.slice(i, i + 8).filter(k => !photoFresh(k, PHOTO_TTL)); if (!part.length) continue;
@@ -667,16 +687,31 @@ td.user{font-family:var(--mono);font-size:13px}
       fig.append(im, cap); box.appendChild(fig);
     }
     if (!hasPhoto(c)) return;
-    const note = document.createElement('span'); note.textContent = 'Loading photo…'; box.prepend(note);
-    photosFor(c).then(list => {
-      if (!row.isConnected) return;
-      if (list.length) note.remove(); else note.textContent = 'Lark did not return a photo for this product.';
-      for (const ph of list) {
-        const img = document.createElement('img'); img.alt = c.product; img.src = ph.url;
-        img.addEventListener('error', () => { for (const k of photoSkus(c)) photoCache.delete(skuKey(k)); img.replaceWith(document.createTextNode('This photo could not be shown' + (ph.name ? ' (' + ph.name + ')' : '') + '. Click the product again to retry. ')); });
-        box.insertBefore(img, fig);
-      }
-    }).catch(e => { if (row.isConnected) note.textContent = 'Could not load the photo: ' + ((e && e.message) || e); });
+    const again = ' Click the product again to retry. ';
+    for (const src of photoSources(c)) {        // each photo on its own: 4Seller once, then Lark once, then a message
+      const note = document.createElement('span'); note.textContent = 'Loading photo…'; box.insertBefore(note, fig);
+      const fromLark = () => {
+        if (!row.isConnected) return;
+        if (!src.lark.length) { note.textContent = 'This photo could not be shown.' + again; return; }
+        larkPhotos(src.lark).then(list => {
+          if (!row.isConnected) return;
+          if (!list.length) { note.textContent = 'No photo came back for this product.' + again; return; }
+          for (const ph of list) {
+            if ([...box.querySelectorAll('img')].some(x => x.src === ph.url)) continue;
+            const img = document.createElement('img'); img.alt = c.product; img.src = ph.url;
+            img.addEventListener('error', () => { for (const k of src.lark) photoCache.delete(skuKey(k)); img.replaceWith(document.createTextNode('This photo could not be shown' + (ph.name ? ' (' + ph.name + ')' : '') + '.' + again)); });
+            box.insertBefore(img, note);
+          }
+          note.remove();
+        }).catch(e => { note.textContent = 'Could not load the photo: ' + ((e && e.message) || e); });
+      };
+      if (!src.shot) { fromLark(); continue; }
+      const img = shotImg(src.shot); img.alt = c.product; let ended = false, timer = 0;
+      const end = ok => { if (ended) return; ended = true; clearTimeout(timer); if (ok) note.remove(); else { img.remove(); fromLark(); } };
+      img.addEventListener('load', () => end(true)); img.addEventListener('error', () => end(false));
+      if (src.lark.length) timer = setTimeout(() => end(false), 5000);      // 4Seller is slow and Lark has a photo
+      box.insertBefore(img, note);
+    }
   }
   function togglePhoto(c, tr, keepOthers) {
     const wasOpen = openPhotos.has(c.product);
@@ -705,7 +740,7 @@ td.user{font-family:var(--mono);font-size:13px}
         (noShelf.length ? ` No bin entered yet: ${noShelf.join(', ')}.` : '') + (unknown.length ? ` Not in 4Seller: ${unknown.join(', ')}.` : '');
     } else el.textContent = '';
   }
-  window.labelSorterSetLocations = (locations, known, withPhoto, matches, absent) => { setLocations(locations, known, withPhoto, matches, absent); if (state) render(); };   // for testing
+  window.labelSorterSetLocations = (locations, known, withPhoto, matches, absent, shots) => { setLocations(locations, known, withPhoto, matches, absent, shots); if (state) render(); };   // for testing
 
   // ---------- page rendering (thumbnails + viewer) ----------
   const renderQueue = new Map();
