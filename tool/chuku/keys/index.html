@@ -40,7 +40,7 @@ input[type=checkbox]{width:auto} label.inline{display:flex;gap:8px;align-items:c
 details summary{cursor:pointer;color:var(--muted);font-size:14px}
 .switch{display:flex;gap:10px;align-items:center;padding:10px 12px;border:1px solid var(--line);border-radius:8px}
 .switch input{width:20px;height:20px}
-table.fs{border-collapse:collapse;width:100%;font-size:14px} table.fs th,table.fs td{text-align:left;padding:5px 8px;border-bottom:1px solid var(--line);vertical-align:top} table.fs th{color:var(--muted);font-weight:500} .scroll{overflow:auto;max-height:70vh} table.fs thead th{position:sticky;top:0;background:var(--panel,#fff)} table.fs td.chk{color:var(--warn);white-space:nowrap} table.fs td.mono{white-space:nowrap} table.fs tr.flag td{background:rgba(245,158,11,.08)}
+table.fs{border-collapse:collapse;width:100%;font-size:14px} table.fs th,table.fs td{text-align:left;padding:5px 8px;border-bottom:1px solid var(--line);vertical-align:top} table.fs th{color:var(--muted);font-weight:500} .scroll{overflow:auto;max-height:70vh} table.fs thead th{position:sticky;top:0;background:var(--panel,#fff)} table.fs td.chk{color:var(--warn);white-space:nowrap} table.fs td.mono{white-space:nowrap} table.fs tr.flag td{background:rgba(245,158,11,.08)} table.fs td input:not([type=checkbox]){min-width:170px} table.fs .mNote{color:var(--warn)} table.fs td .btn{padding:5px 10px;white-space:nowrap}
 @media (max-width:640px){ .row .btn{flex:1 1 auto} }
 </style>
 </head>
@@ -73,6 +73,14 @@ table.fs{border-collapse:collapse;width:100%;font-size:14px} table.fs th,table.f
       <p class="muted" id="fsText">Checking…</p>
       <div class="row"><button class="btn primary" id="fsConnect" hidden>Connect 4Seller</button><button class="btn" id="fsSample" hidden>Show all items</button><button class="btn danger" id="fsDisconnect" hidden>Disconnect</button><span class="msg" id="fsMsg"></span></div>
       <div id="fsOut" class="scroll"></div>
+    </section>
+
+    <section class="panel stack" id="mBox" hidden>
+      <div class="row"><h2 class="grow">Product matches (Whatnot name to 4Seller SKU)</h2><button class="btn" id="mLoad">Show matches</button></div>
+      <p class="muted">For slips that print no SKU, or a SKU 4Seller does not have. Approve which 4Seller SKU each product is, once, and the label sorter shows its bin from then on. Only approved matches are used, and a slip SKU that 4Seller does have always wins.</p>
+      <p class="msg" id="mMsg"></p>
+      <div id="mOut" class="stack"></div>
+      <datalist id="mSkus"></datalist>
     </section>
 
     <section class="stack" id="keys"><p class="muted">Loading…</p></section>
@@ -244,6 +252,7 @@ table.fs{border-collapse:collapse;width:100%;font-size:14px} table.fs th,table.f
     $('fsConnect').hidden = on; $('fsConnect').textContent = again ? 'Connect 4Seller again' : 'Connect 4Seller';
     $('fsSample').hidden = !on; $('fsDisconnect').hidden = !on && !again;
     if (!on) { $('fsOut').innerHTML = ''; fsRows = []; }
+    $('mBox').hidden = !on; if (!on) { $('mOut').innerHTML = ''; mData = null; }
     delete $('fsDisconnect').dataset.sure; $('fsDisconnect').textContent = 'Disconnect';     // an unanswered "are you sure" does not stay armed
   }
   async function fsLoad() {
@@ -328,6 +337,72 @@ table.fs{border-collapse:collapse;width:100%;font-size:14px} table.fs th,table.f
     try { await fs({ action: 'disconnect' }); fsSay('Disconnected.', 'ok'); } catch (e) { fsSay(e.message, 'err'); }
     delete $('fsDisconnect').dataset.sure; $('fsDisconnect').textContent = 'Disconnect'; $('fsDisconnect').disabled = false;
     fsLoad();
+  });
+
+  // ---------- product matches ----------
+  // "This product name on a Whatnot slip is this SKU in 4Seller." Suggested rows and products from recent slips wait
+  // here until a person approves them; the label sorter uses approved rows only.
+  let mData = null, mInv = new Map();           // the last answer; SKU key -> { sku, product, bins }
+  const mKey = v => String(v ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const mSay = (t, cls) => { $('mMsg').textContent = t; $('mMsg').className = 'msg ' + (cls || ''); };
+  const mWhat = sku => { const r = mInv.get(mKey(sku)); return r ? { ok: true, text: `${r.product || '(no name)'} · ${r.bins.length ? r.bins.join(', ') : 'no bin'}` } : { ok: false, text: String(sku || '').trim() ? (mData.inventory_error ? '4Seller could not be read' : 'not a SKU in 4Seller') : '' }; };
+  function mRender() {
+    const byName = (a, b) => a.product.localeCompare(b.product);
+    const sug = mData.matches.filter(m => m.status === 'suggested'), done = mData.matches.filter(m => m.status !== 'suggested').sort(byName);
+    const guess = m => /^check/i.test(m.note || '');
+    const wait = [...sug.sort((a, b) => guess(a) - guess(b) || byName(a, b)).map(m => ({ product: m.product, slip: m.slip_sku || '', sku: m.sku || '', tick: !guess(m) && mWhat(m.sku).ok, note: m.note || '', flag: guess(m) })),
+      ...mData.open.map(o => ({ product: o.product, slip: o.slip_skus.join(', '), sku: '', tick: false, note: `${o.units} unit${o.units === 1 ? '' : 's'}, last ${fmtDate(o.last_date)}`, flag: false }))];
+    // Rows already filled in but not approved yet keep what was typed and ticked when the list is drawn again.
+    const typed = new Map([...document.querySelectorAll('#mOut tr[data-edited]')].map(tr => [tr.dataset.product, { sku: tr.querySelector('.mSku').value, tick: tr.querySelector('.mTick').checked }]));
+    for (const w of wait) if (typed.has(w.product)) Object.assign(w, typed.get(w.product), { edited: true });
+    const out = $('mOut'), box = out.querySelector('.scroll'), at = box && box.closest('#mDone') === null ? box.scrollTop : 0;
+    out.innerHTML = (mData.inventory_error ? `<p class="err">4Seller could not be read (${esc(mData.inventory_error)}), so names and bins are missing here. Try again in a moment.</p>` : '') +
+      (wait.length ? `<div class="scroll"><table class="fs"><thead><tr><th>Approve</th><th>Product on the slip</th><th>Slip SKU</th><th>4Seller SKU</th><th>In 4Seller this is</th><th></th></tr></thead><tbody>${wait.map((w, i) => { const t = mWhat(w.sku);
+          return `<tr data-product="${esc(w.product)}"${w.edited ? ' data-edited="1"' : ''}${w.flag ? ' class="flag"' : ''}><td><input type="checkbox" class="mTick" aria-label="Approve ${esc(w.product)}"${w.tick ? ' checked' : ''}></td><td>${esc(w.product)}<br><small class="${w.flag ? 'mNote' : 'muted'}">${esc(w.note)}</small></td><td class="mono">${esc(w.slip) || '<span class="muted">none</span>'}</td><td><input class="mSku mono" list="mSkus" value="${esc(w.sku)}" placeholder="type a SKU or name" aria-label="4Seller SKU for ${esc(w.product)}"></td><td class="mWhat${t.ok ? '' : ' err'}">${esc(t.text)}</td><td><button class="btn mNone">Not in 4Seller</button></td></tr>`; }).join('')}</tbody></table></div>
+        <div class="row"><button class="btn primary" id="mApprove"></button></div>` : '<p class="muted">Nothing is waiting. Products from new slips show up here after the PDF is dropped in the label sorter.</p>') +
+      (done.length ? `<details id="mDone"><summary>${done.filter(m => m.status === 'approved').length} approved, ${done.filter(m => m.status === 'none').length} marked not in 4Seller</summary><div class="scroll"><table class="fs"><thead><tr><th>Product on the slip</th><th>4Seller SKU</th><th>In 4Seller this is</th><th>Decided</th><th></th></tr></thead><tbody>${done.map(m => { const t = mWhat(m.sku);
+          return `<tr data-key="${esc(m.name_key)}"><td>${esc(m.product)}</td><td class="mono">${m.status === 'none' ? '<span class="muted">not in 4Seller</span>' : esc(m.sku)}</td><td class="${t.ok || m.status === 'none' ? '' : 'err'}">${m.status === 'none' ? '' : esc(t.text)}</td><td>${esc(m.decided_by || '')} ${esc(fmtDate(m.decided_at))}</td><td><button class="btn mUndo">Undo</button></td></tr>`; }).join('')}</tbody></table></div></details>` : '');
+    const again = out.querySelector('.scroll'); if (again && !again.closest('#mDone')) again.scrollTop = at;
+    mCount();
+  }
+  const mTicked = () => [...document.querySelectorAll('#mOut tr[data-product]')].filter(tr => tr.querySelector('.mTick').checked);
+  function mCount() { const b = $('mApprove'); if (b) { const n = mTicked().length; b.disabled = !n; b.textContent = n ? `Approve ${n} ticked` : 'Approve ticked'; } }
+  async function mRefresh(said) {
+    const wasOpen = $('mDone') && $('mDone').open;
+    mData = await fs({ action: 'matches' });
+    mInv = new Map(mData.inventory.map(r => [mKey(r.sku), r]));
+    $('mSkus').innerHTML = mData.inventory.map(r => `<option value="${esc(r.sku)}">${esc(r.product)}${r.bins.length ? ' · ' + esc(r.bins.join(', ')) : ''}</option>`).join('');
+    mRender(); if (wasOpen && $('mDone')) $('mDone').open = true;
+    mSay(said || '', said ? 'ok' : ''); $('mLoad').textContent = 'Refresh';
+  }
+  let mBusy = false;                            // one thing at a time; the list cannot be touched while it is saved or read again
+  async function mDo(doing, work) {
+    if (mBusy) return;
+    mBusy = true; $('mOut').inert = true; $('mLoad').disabled = true; mSay(doing);
+    let said = null;
+    try { said = await work(); await mRefresh(said); }
+    catch (e) {
+      if (said) { $('mOut').innerHTML = ''; mSay(`${said} The list could not be read again (${e.message}). Press Refresh.`, 'err'); }   // saved: the old rows must not be approved again
+      else mSay(e.message, 'err');
+    }
+    mBusy = false; $('mOut').inert = false; $('mLoad').disabled = false; mCount();
+  }
+  $('mLoad').addEventListener('click', () => mDo('Reading the match list and 4Seller…', async () => ''));
+  $('mOut').addEventListener('input', e => {
+    const tr = e.target.closest('tr[data-product]'); if (!tr) return;
+    tr.dataset.edited = '1';
+    if (e.target.classList.contains('mSku')) { const t = mWhat(e.target.value), td = tr.querySelector('.mWhat'); td.textContent = t.text; td.className = 'mWhat' + (t.ok ? '' : ' err'); tr.querySelector('.mTick').checked = t.ok; }
+    mCount();
+  });
+  $('mOut').addEventListener('click', e => {
+    const btn = e.target.closest('button'); if (!btn) return;
+    const tr = btn.closest('tr');
+    if (btn.id === 'mApprove') {
+      const items = mTicked().map(r => ({ product: r.dataset.product, sku: r.querySelector('.mSku').value.trim() }));
+      const empty = items.filter(x => !x.sku); if (empty.length) { mSay(`Choose a 4Seller SKU first for: ${empty.map(x => x.product).join('; ')}`, 'err'); return; }
+      mDo('Saving…', async () => { const r = await fs({ action: 'match_save', items }); return `${r.saved} approved. The label sorter uses them within a minute; drop the PDF again to see their bins.`; });
+    } else if (btn.classList.contains('mNone')) mDo('Saving…', async () => { await fs({ action: 'match_save', items: [{ product: tr.dataset.product, sku: null }] }); return `Marked as not in 4Seller: ${tr.dataset.product}`; });
+    else if (btn.classList.contains('mUndo')) mDo('Undoing…', async () => { await fs({ action: 'match_undo', keys: [tr.dataset.key] }); return 'Back in the waiting list. The label sorter stops using it until it is approved again.'; });
   });
 
   window.addEventListener('storage', e => { if (e.key === 'fsChanged') fsLoad(); });
