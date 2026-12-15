@@ -86,10 +86,10 @@ table.fs{border-collapse:collapse;width:100%;font-size:14px} table.fs th,table.f
 
     <section class="panel stack" id="aBox">
       <div class="row"><h2 class="grow">Missing SKU messages (Lark)</h2><span id="aPill"></span></div>
-      <p class="muted">When a dropped PDF has products with no SKU, a bot tells your Lark group, with a button to the <a href="/tool/chuku/skus/">Missing SKUs page</a>. It takes about 5 minutes from 11 AM to 7 PM Pacific, and up to 3 hours at other times. Every product is announced once, and once more if it is still missing 2 days later. Products Chuku already has a guess for are only counted. No customer details are sent.</p>
+      <p class="muted">When a dropped PDF has products with no SKU, or with a SKU 4Seller does not have, a bot sends your Lark group a table: the product, its SKU in 4Seller, and what to update in Whatnot. A button opens the <a href="/tool/chuku/skus/">Missing SKUs page</a>. It takes about 5 minutes from 11 AM to 7 PM Pacific, and up to 3 hours at other times. Every product is announced once, and once more if it is still not right 2 days later. A SKU that is only a guess says so. No customer details are sent.</p>
       <p class="muted" id="aText"></p>
       <form class="row" id="aForm" hidden><div class="field grow"><span>Link of the group's bot. In the Lark desktop app: group settings, Bots, Add bot, Custom bot, copy the webhook link.</span><input type="password" id="aUrl" autocomplete="off" placeholder="https://open.larksuite.com/open-apis/bot/v2/hook/…" aria-label="Lark bot link"></div><button class="btn primary">Connect and say hello</button></form>
-      <div class="row" id="aOn" hidden><button class="btn" id="aTest">Send a test message</button><button class="btn danger" id="aOff">Stop messages</button></div>
+      <div class="row" id="aOn" hidden><button class="btn" id="aTest">Send an example table</button><button class="btn danger" id="aOff">Stop messages</button></div>
       <p class="msg" id="aMsg" role="status"></p>
       <div class="field"><span>People who may fill in SKUs. They sign in with this email and see only the Missing SKUs page: product names, SKUs, bins and photos.</span><div id="aPeople"></div></div>
       <form class="row" id="aAdd"><input type="email" class="grow" id="aEmail" required placeholder="name@example.com" aria-label="Email of a person who may fill in SKUs"><button class="btn">Add person</button></form>
@@ -506,7 +506,7 @@ table.fs{border-collapse:collapse;width:100%;font-size:14px} table.fs th,table.f
     const s = await fs({ action: 'alert_status' }), on = !!s.hook_hint, n = s.next.length;
     $('aPill').innerHTML = !on ? '<span class="pill warn">not connected</span>' : s.last_error ? '<span class="pill bad">problem</span>' : '<span class="pill good">on</span>';
     $('aText').textContent = (on ? `Connected by ${s.connected_by || '?'} on ${fmtWhen(s.connected_at)} (link ends in ${s.hook_hint}). Last message ${s.last_sent_at ? fmtWhen(s.last_sent_at) + `, ${s.last_count} product${s.last_count === 1 ? '' : 's'}` : 'none yet'}.${s.last_error ? ` Last problem: ${s.last_error}. Chuku tries again by itself after half an hour.` : ''}` : 'No group is connected, so nothing is sent.') +
-      ` ${n ? `Next message: ${s.next.slice(0, 5).join('; ')}${n > 5 ? ` and ${n - 5} more` : ''}.` : 'No new product is waiting to be announced.'}${s.guessed ? ` ${s.guessed} more on recent slips only need${s.guessed === 1 ? 's' : ''} a yes.` : ''}`;
+      ` ${n ? `Next message: ${s.next.slice(0, 5).join('; ')}${n > 5 ? ` and ${n - 5} more` : ''}.` : 'No new product is waiting to be announced.'}`;
     $('aForm').hidden = on; $('aOn').hidden = !on; delete $('aOff').dataset.sure; $('aOff').textContent = 'Stop messages';
     $('aPeople').innerHTML = s.helpers.length ? s.helpers.map(h => `<div class="row"><span class="mono">${esc(h.email)}</span><button type="button" class="btn danger" data-email="${esc(h.email)}">Remove</button></div>`).join('') : '<p class="muted">Nobody yet. You and everyone with full Chuku access can always use it.</p>';
   }

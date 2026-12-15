@@ -38,7 +38,7 @@ input{font:inherit;padding:10px 12px;border:1px solid var(--line-strong);border-
   <header class="stack" data-chuku-app>
     <div class="row"><div class="grow"><h1>Missing SKUs</h1></div><span class="muted" id="whoEmail"></span><button class="btn" id="signOut">Sign out</button></div>
     <nav class="nav row" id="nav" hidden><a href="/tool/chuku/data/">Data</a><a href="/tool/chuku/keys/">Keys</a><a class="on" href="/tool/chuku/skus/">SKUs</a><a href="/tool/chuku/order-management/">Orders</a><a href="/tool/chuku/pay/">Packer pay</a></nav>
-    <p class="muted">The packing slips print no SKU for these products, so the packer cannot see their bin. Pick the right 4Seller product for each one. Please also add the SKU to the product in Whatnot, so the next slip prints it.</p>
+    <p class="muted">The packing slips print no SKU for these products, or one 4Seller does not have, so the packer cannot see their bin. Pick the right 4Seller product for each one. Please also put that SKU on the product in Whatnot, so the next slip prints it.</p>
   </header>
   <div class="row bar" data-chuku-app><button class="btn" id="refresh">Refresh</button><span class="msg grow" id="msg" role="status"></span></div>
   <main data-chuku-app class="stack" id="list"></main>
@@ -76,10 +76,10 @@ input{font:inherit;padding:10px 12px;border:1px solid var(--line-strong);border-
 
   function draw(card) {
     const e = items[card.dataset.i], guess = e.guess && bySku.get(key(e.guess));
-    const head = `<div><h3>${esc(e.title || e.product)}</h3><small class="muted">${e.units ? `${e.units} unit${e.units === 1 ? '' : 's'} on recent slips, newest ${esc(day(e.last_date))}` : 'From older slips'}</small></div>`;
+    const head = `<div><h3>${esc(e.title || e.product)}</h3><small class="muted">${e.units ? `${e.units} unit${e.units === 1 ? '' : 's'} on recent slips, newest ${esc(day(e.last_date))}` : 'From older slips'}</small>${e.slip_sku ? `<br><small class="warn">The slip prints <b class="mono">${esc(e.slip_sku)}</b>, which 4Seller does not have.</small>` : ''}</div>`;
     if (e.saved !== undefined) {
       const x = e.saved && bySku.get(key(e.saved));
-      card.innerHTML = head + `<p class="ok">${e.saved === null ? 'Saved: this one never has a SKU.' : 'Saved.'}</p>${x ? `<div class="pick">${face(x)}</div>` : e.saved ? `<p class="mono">${esc(e.saved)}</p>` : ''}${e.saved ? `<small class="muted">Now add <b class="mono">${esc(e.saved)}</b> to this product in Whatnot too.</small>` : ''}<div class="row"><button class="btn" data-do="undo">Undo</button></div>`;
+      card.innerHTML = head + `<p class="ok">${e.saved === null ? 'Saved: this one never has a SKU.' : 'Saved.'}</p>${x ? `<div class="pick">${face(x)}</div>` : e.saved ? `<p class="mono">${esc(e.saved)}</p>` : ''}${e.saved ? `<small class="muted">Now put <b class="mono">${esc(e.saved)}</b> on this product in Whatnot too${e.slip_sku ? `, in place of ${esc(e.slip_sku)}` : ''}.</small>` : ''}<div class="row"><button class="btn" data-do="undo">Undo</button></div>`;
     } else if (guess && !e.open) {
       card.innerHTML = head + `<small class="${/^check/i.test(e.note || '') ? 'warn' : 'muted'}">${/^check/i.test(e.note || '') ? 'Only a guess, please look closely:' : 'We think it is this one:'}</small><div class="pick">${face(guess)}</div><div class="row"><button class="btn primary" data-do="yes">Yes, that is it</button><button class="btn" data-do="open">No, pick another</button></div>`;
     } else if (!e.open) card.innerHTML = head + '<div class="row"><button class="btn primary" data-do="open">Find its SKU</button></div>';
@@ -99,7 +99,7 @@ input{font:inherit;padding:10px 12px;border:1px solid var(--line-strong);border-
     const card = (e, i) => `<section class="card" data-i="${i}"></section>`, part = (title, list) => list.length ? `<h2>${title}</h2>${list.map(e => card(e, items.indexOf(e))).join('')}` : '';
     const open = items.filter(e => e.saved === undefined), guess = e => e.guess && bySku.has(key(e.guess));
     const old = done.map(d => ({ product: d.product, units: 0, saved: d.sku, was: true })); items.push(...old);
-    $('list').innerHTML = (open.length ? part(`Need a SKU (${open.filter(e => !guess(e)).length})`, open.filter(e => !guess(e))) + part(`Only need a yes (${open.filter(guess).length})`, open.filter(guess)) : '<section class="card"><p>Nothing is missing. Every product on the recent slips has a SKU.</p></section>') + part('You answered in the last 7 days', old);
+    $('list').innerHTML = (open.length ? part(`Need a SKU (${open.filter(e => !guess(e)).length})`, open.filter(e => !guess(e))) + part(`Only need a yes (${open.filter(guess).length})`, open.filter(guess)) : '<section class="card"><p>Nothing is missing. Every product on the recent slips has a SKU that 4Seller knows.</p></section>') + part('You answered in the last 7 days', old);
     for (const c of document.querySelectorAll('.card[data-i]')) draw(c);
   }
 
