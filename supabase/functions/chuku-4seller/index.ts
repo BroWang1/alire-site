@@ -10,6 +10,8 @@
 //         caller sends is only compared with that copy: it never reaches 4Seller.
 //         With products: ["JIE STAR ...", ...] (names as the slips print them) it also answers, for the names on the
 //         approved match list (table sku_matches), the 4Seller SKU and its bins.
+//         4Seller's connection leaves bundles out. A SKU on the bundle list (table sku_bundles) is answered with the
+//         bins of its items: bundles: { sku: [{ sku, qty, bins }] }. Every item has to be picked, not any one of them.
 // Body: { action: "status" }                    is Chuku connected
 //       { action: "start" }                     begin a sign-in; answers the 4Seller address to send the browser to
 //       { action: "finish", code, state }       4Seller sent the browser back with a one-time code; trade it for the sign-in
@@ -19,6 +21,10 @@
 //                                               and 4Seller's SKUs with their names, to choose from
 //       { action: "match_save", items: [{ product, sku }] }   approve matches; sku null = "not in 4Seller"
 //       { action: "match_undo", keys: [name_key] }            put decided products back to waiting (not used until approved again)
+//       { action: "bundles" }                   the bundle list, and 4Seller's SKUs with their names, to choose from
+//       { action: "bundle_save", sku, product, parts: [{ sku, qty }], was }   add or change a bundle; was = saved_at of
+//                                               the version being changed, null for a new one
+//       { action: "bundle_remove", sku }        take a bundle off the list
 //       { action: "disconnect" }                forget the sign-in
 import { createClient } from "npm:@supabase/supabase-js@2";
 
@@ -394,6 +400,52 @@ async function matchesNow() {
   return matchMem.map;
 }
 
+// ---------- the bundle list (bundle SKU -> the 4Seller products in it) ----------
+type Part = { sku: string; qty: number };
+type Bundle = { sku_key: string; sku: string; product: string; parts: Part[]; saved_by: string | null; saved_at: string };
+let bundleMem: { read: number; map: Map<string, Bundle> } | null = null;
+async function readBundles(): Promise<Map<string, Bundle>> {
+  const { data, error } = await admin.from("sku_bundles").select("sku_key, sku, product, parts, saved_by, saved_at").order("sku").limit(1000);
+  if (error) throw new Fail(500, "the bundle list is not set up (run chuku/sku-bundles.sql): " + error.message);
+  return new Map((data ?? []).map((r) => [String(r.sku_key), r as Bundle]));
+}
+// For the public lookup: remembered for 20 seconds, like the bins. When it cannot be read the last list is used, or none.
+async function bundlesNow(): Promise<Map<string, Bundle>> {
+  if (bundleMem && Date.now() - bundleMem.read < 20_000) return bundleMem.map;
+  try { bundleMem = { read: Date.now(), map: await readBundles() }; } catch { return bundleMem?.map ?? new Map(); }
+  return bundleMem.map;
+}
+type Found = { bins: string[]; parts: { sku: string; qty: number; bins: string[] }[] | null };
+// A SKU's bins. A bin 4Seller itself gives for the SKU wins; a bundle gets the bins of its items. bins is every bin of
+// every item, and empty when an item has none: part of a bundle must never look like all of it. null = unknown SKU.
+function find(sku: string, map: Map<string, string[]>, bundles: Map<string, Bundle>): Found | null {
+  const own = map.get(skuKey(sku)), bundle = own?.length ? undefined : bundles.get(skuKey(sku));
+  if (!bundle) return own ? { bins: own, parts: null } : null;
+  const parts = bundle.parts.map((p) => ({ sku: String(p.sku), qty: Number(p.qty) || 1, bins: map.get(skuKey(p.sku)) ?? [] }));
+  return { bins: parts.every((p) => p.bins.length) ? [...new Set(parts.flatMap((p) => p.bins))] : [], parts };
+}
+// 4Seller's products with their names, then the bundles, so a person can see what they are choosing. Read fresh.
+type Item = { sku: string; product: string; bins: string[]; parts?: Found["parts"] };      // parts: only for a bundle
+async function inventoryNow(bundles: Map<string, Bundle>): Promise<{ inventory: Item[]; inventory_error: string | null }> {
+  try {
+    const recs = await pullRecords(), names = new Map<string, string>(), rows = shape(recs);
+    for (const r of recs) { const k = skuKey(r?.sku); if (k && !names.get(k)) names.set(k, String(r?.productName ?? "").slice(0, 300)); }
+    const map = new Map(rows.map((r) => [skuKey(r.sku), r.bins]));
+    const item = (sku: string, product: string): Item => { const f = find(sku, map, bundles); return { sku, product, bins: f?.bins ?? [], ...(f?.parts ? { parts: f.parts } : {}) }; };
+    const items = rows.map((r) => item(r.sku, names.get(skuKey(r.sku)) ?? ""));
+    for (const b of bundles.values()) if (!map.has(b.sku_key)) items.push(item(b.sku, b.product));
+    return { inventory: items, inventory_error: null };
+  } catch (e) { return { inventory: [], inventory_error: String((e as any)?.message ?? e).slice(0, 300) }; }
+}
+// Which of these SKUs 4Seller does not have. The copy can be a few minutes old: a SKU it lacks may have just been
+// added, so 4Seller itself is asked about those.
+async function notInFourSeller(skus: string[], map: Map<string, string[]>): Promise<string[]> {
+  const unknown = skus.filter((x) => !map.has(skuKey(x))); if (!unknown.length) return [];
+  const bad: string[] = [], ask = unknown.filter((x) => skuKey(x)).slice(0, 20), call = ask.length ? await openMcp() : null;
+  for (const sku of unknown) if (!call || !ask.includes(sku) || !records(await call("list_inventory", { sku, pageCurrent: 1, pageSize: 5 })).some((r) => skuKey(r?.sku) === skuKey(sku))) bad.push(sku || "(empty)");
+  return bad;
+}
+
 // The request text, or null when it is longer than any real question (the rest is read and thrown away:
 // answering before the whole request has arrived leaves the caller hanging).
 async function readBody(req: Request, max = 100_000): Promise<string | null> {
@@ -420,25 +472,26 @@ Deno.serve(async (req) => {
   if (action === "locations") {
     try {
       const asked = (Array.isArray(body.skus) ? body.skus.slice(0, 500) : []).filter((x) => typeof x === "string" || typeof x === "number").map((x) => String(x).slice(0, 60)).filter(Boolean);
-      const b = await bins();
+      const b = await bins(), list = await bundlesNow();
       const locations: Record<string, string[]> = {}, known: string[] = [], photos: Record<string, string> = {};
+      const bundles: Record<string, NonNullable<Found["parts"]>> = {};
       const addPhoto = (sku: string) => { const u = b.photo.get(skuKey(sku)); if (u) photos[sku] = u; };
-      for (const sku of asked) { const hit = b.map.get(skuKey(sku)); if (!hit) continue; known.push(sku); if (hit.length) locations[sku] = hit; addPhoto(sku); }
+      for (const sku of asked) { const hit = find(sku, b.map, list); if (!hit) continue; known.push(sku); if (hit.bins.length) locations[sku] = hit.bins; if (hit.parts) bundles[sku] = hit.parts; addPhoto(sku); }
       // Product names on the approved match list. A problem here never costs the caller the bins above.
       const matches: Record<string, { sku: string; bins: string[] }> = {}, absent: string[] = [];
       const names = (Array.isArray(body.products) ? body.products.slice(0, 500) : []).filter((x) => typeof x === "string" && x) as string[];
       if (names.length) {
         try {
-          const list = await matchesNow();
+          const approved = await matchesNow();
           for (const full of names) {
-            const name = full.slice(0, NAME_MAX), m = list.get(nameKey(name)); if (!m) continue;
+            const name = full.slice(0, NAME_MAX), m = approved.get(nameKey(name)); if (!m) continue;
             if (m.status === "none") { absent.push(name); continue; }
-            const hit = m.status === "approved" && m.sku ? b.map.get(skuKey(m.sku)) : undefined;
-            if (hit) { matches[name] = { sku: String(m.sku), bins: hit }; addPhoto(String(m.sku)); }      // a SKU 4Seller no longer has is not shown
+            const hit = m.status === "approved" && m.sku ? find(m.sku, b.map, list) : null;
+            if (hit) { matches[name] = { sku: String(m.sku), bins: hit.bins }; if (hit.parts) bundles[String(m.sku)] = hit.parts; addPhoto(String(m.sku)); }      // a SKU 4Seller no longer has is not shown
           }
         } catch { /* no match list: the slip SKUs still work */ }
       }
-      return json(200, { ok: true, asked: asked.length, known, locations, matches, absent, photos, as_of: new Date(b.at).toISOString() });
+      return json(200, { ok: true, asked: asked.length, known, locations, bundles, matches, absent, photos, as_of: new Date(b.at).toISOString() });
     } catch (e) {
       return json(200, { ok: false, error: e instanceof Fail && e.code === "not_connected" ? "4Seller is not connected" : e instanceof Fail && e.code === "busy" ? "4Seller is being read, try again in a moment" : "4Seller could not be read" });
     }
@@ -525,16 +578,10 @@ Deno.serve(async (req) => {
 
     if (action === "matches") {
       const list = await readMatches();
-      // 4Seller's own names, so a person can see what they are approving. Read fresh, as "sample" does.
-      let inventory: { sku: string; product: string; bins: string[] }[] = [], inventoryError: string | null = null;
-      try {
-        const recs = await pullRecords(), names = new Map<string, string>();
-        for (const r of recs) { const k = skuKey(r?.sku); if (k && !names.get(k)) names.set(k, String(r?.productName ?? "").slice(0, 300)); }
-        inventory = shape(recs).map((r) => ({ sku: r.sku, product: names.get(skuKey(r.sku)) ?? "", bins: r.bins }));
-      } catch (e) { inventoryError = String((e as any)?.message ?? e).slice(0, 300); }
+      const { inventory, inventory_error } = await inventoryNow(await readBundles());
       // Products on recent slips whose SKU 4Seller does not have. Without 4Seller's list that cannot be told.
       const open = new Map<string, { name_key: string; product: string; slip_skus: string[]; units: number; last_date: string | null }>();
-      if (!inventoryError) {
+      if (!inventory_error) {
         const { data, error } = await admin.rpc("sku_match_candidates", { p_days: 45 });
         if (error) throw new Fail(500, "the match list is not set up (run chuku/sku-matches.sql): " + error.message);
         const known = new Set(inventory.map((r) => skuKey(r.sku)));
@@ -546,24 +593,63 @@ Deno.serve(async (req) => {
           e.units += Number(r.units) || 0; if (r.last_date && (!e.last_date || r.last_date > e.last_date)) e.last_date = r.last_date;
         }
       }
-      return json(200, { ok: true, matches: [...list.values()], open: [...open.values()].sort((a, b) => b.units - a.units), inventory, inventory_error: inventoryError });
+      return json(200, { ok: true, matches: [...list.values()], open: [...open.values()].sort((a, b) => b.units - a.units), inventory, inventory_error });
+    }
+
+    if (action === "bundles") {
+      const list = await readBundles();
+      return json(200, { ok: true, bundles: [...list.values()], ...(await inventoryNow(list)) });
+    }
+
+    if (action === "bundle_save") {
+      const sku = String(body.sku ?? "").trim().slice(0, 60), key = skuKey(sku), product = String(body.product ?? "").trim().slice(0, 300);
+      if (!key) return json(422, { error: "the bundle SKU is missing" });
+      const given = Array.isArray(body.parts) ? body.parts as any[] : [], parts: Part[] = [];
+      if (!given.length || given.length > 20) return json(422, { error: "a bundle needs 1 to 20 items" });
+      for (const x of given) {
+        const p = { sku: String(x?.sku ?? "").trim().slice(0, 60), qty: Number(x?.qty) };
+        if (!skuKey(p.sku)) return json(422, { error: "an item has no SKU" });
+        if (!Number.isInteger(p.qty) || p.qty < 1 || p.qty > 99) return json(422, { error: `how many of ${p.sku} are in the bundle? Use a whole number from 1 to 99` });
+        if (skuKey(p.sku) === key) return json(422, { error: "a bundle cannot be an item of itself" });
+        if (parts.some((o) => skuKey(o.sku) === skuKey(p.sku))) return json(422, { error: p.sku + " is in the list twice; use the number beside it instead" });
+        parts.push(p);
+      }
+      const b = await bins(), current = (await readBundles()).get(key), was = body.was == null ? null : String(body.was);
+      if (current && !was) return json(409, { error: current.sku + " is already on the list. Use Edit to change it. Nothing was saved." });
+      const changed = () => json(409, { error: "someone changed or removed this bundle meanwhile. Nothing was saved. Press Refresh, then Edit again." });
+      if (was && (!current || current.saved_at !== was)) return changed();
+      if (!current && !(await notInFourSeller([sku], b.map)).length) return json(422, { error: sku + " is a normal product in 4Seller, not a bundle. Nothing was saved." });
+      const bad = await notInFourSeller(parts.map((p) => p.sku), b.map);
+      if (bad.length) return json(422, { error: "not a SKU in 4Seller: " + bad.join(", ") + ". Nothing was saved." });
+      // The write itself checks again: asking 4Seller above takes a moment, and someone else may have saved meanwhile.
+      const values = { sku_key: key, sku, product, parts, saved_by: email, saved_at: new Date().toISOString() }, table = admin.from("sku_bundles");
+      const { data: wrote, error } = was ? await table.update(values).eq("sku_key", key).eq("saved_at", was).select("sku_key") : await table.insert(values).select("sku_key");
+      if (error?.code === "23505" || (!error && !wrote?.length)) return changed();
+      if (error) throw new Fail(500, "could not save the bundle: " + error.message);
+      bundleMem = null;
+      await log("sku_bundle_save", { sku, product, parts, before: current?.parts ?? null });
+      return json(200, { ok: true, sku });
+    }
+
+    if (action === "bundle_remove") {
+      const { data, error } = await admin.from("sku_bundles").delete().eq("sku_key", skuKey(body.sku)).select("sku, product, parts");
+      if (error) throw new Fail(500, "could not remove the bundle: " + error.message);
+      bundleMem = null;
+      await log("sku_bundle_remove", { items: data ?? [] });      // the whole row, so it can be put back
+      return json(200, { ok: true, removed: (data ?? []).length });
     }
 
     if (action === "match_save") {
       const given = Array.isArray(body.items) ? body.items.slice(0, 300) : [];
-      const b = await bins(), now = new Date().toISOString(), rows = new Map<string, Record<string, unknown>>(), unknown: string[] = [];
+      const b = await bins(), bundles = await readBundles(), now = new Date().toISOString(), rows = new Map<string, Record<string, unknown>>(), unknown: string[] = [];
       for (const x of given as any[]) {
         const product = String(x?.product ?? "").trim().slice(0, NAME_MAX), key = nameKey(product), sku = x?.sku == null ? null : String(x.sku).trim().slice(0, 60);
         if (!key) return json(422, { error: "a product name is missing" });
-        if (sku !== null && !b.map.has(skuKey(sku)) && !unknown.includes(sku)) unknown.push(sku);
+        if (sku !== null && !bundles.has(skuKey(sku)) && !b.map.has(skuKey(sku)) && !unknown.includes(sku)) unknown.push(sku);
         rows.set(key, { name_key: key, product, sku, status: sku === null ? "none" : "approved", note: null, decided_by: email, decided_at: now });
       }
-      // The copy can be a few minutes old: a SKU it does not have may have just been added, so ask 4Seller itself.
-      if (unknown.length) {
-        const bad: string[] = [], ask = unknown.filter((x) => skuKey(x)).slice(0, 20), call = ask.length ? await openMcp() : null;
-        for (const sku of unknown) if (!call || !ask.includes(sku) || !records(await call("list_inventory", { sku, pageCurrent: 1, pageSize: 5 })).some((r) => skuKey(r?.sku) === skuKey(sku))) bad.push(sku || "(empty)");
-        if (bad.length) return json(422, { error: "not a SKU in 4Seller: " + bad.join(", ") + ". Nothing was saved." });
-      }
+      const bad = await notInFourSeller(unknown, b.map);
+      if (bad.length) return json(422, { error: "not a SKU in 4Seller: " + bad.join(", ") + ". Nothing was saved." });
       if (!rows.size) return json(422, { error: "nothing to save" });
       // A page opened before someone else decided must not undo that decision without a word.
       const current = await readMatches(), taken = [...rows.values()].filter((r) => { const m = current.get(String(r.name_key)); return !!m && m.status !== "suggested" && (m.status !== r.status || skuKey(m.sku) !== skuKey(r.sku)); });
