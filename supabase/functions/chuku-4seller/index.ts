@@ -11,7 +11,8 @@
 // Body: { action: "status" }                    is Chuku connected
 //       { action: "start" }                     begin a sign-in; answers the 4Seller address to send the browser to
 //       { action: "finish", code, state }       4Seller sent the browser back with a one-time code; trade it for the sign-in
-//       { action: "sample", skus?: [codes] }    first rows of the inventory, or the rows of the given SKU codes
+//       { action: "sample", skus?: [codes], all?: true }   first rows of the inventory, the rows of the given SKU codes,
+//                                               or with all: every row (names and stock included; signed-in users only)
 //       { action: "disconnect" }                forget the sign-in
 import { createClient } from "npm:@supabase/supabase-js@2";
 
@@ -268,7 +269,7 @@ function shape(recs: any[]): BinRow[] {
 }
 // The whole inventory, page by page. Throws rather than hand back a part of it: a short answer saved as the
 // full list would show products as "not in 4Seller".
-async function pullAll(): Promise<{ rows: BinRow[]; total: number }> {
+async function pullRecords(): Promise<any[]> {
   const stopAt = Date.now() + 60_000, call = await openMcp(), seen = new Set<string>(), recs: any[] = [];
   let total: number | null = null, lastFull = true;
   for (let page = 1; ; page++) {
@@ -280,6 +281,10 @@ async function pullAll(): Promise<{ rows: BinRow[]; total: number }> {
   }
   // Complete only when 4Seller's own count is reached (or, with no count given, when the last page was a short one).
   if (total !== null ? recs.length < total : (lastFull || !recs.length)) throw new Fail(502, `4Seller gave ${recs.length} of ${total ?? "an unknown number of"} inventory rows`);
+  return recs;
+}
+async function pullAll(): Promise<{ rows: BinRow[]; total: number }> {
+  const recs = await pullRecords();
   return { rows: shape(recs), total: recs.length };
 }
 async function readCopy(): Promise<{ rows: BinRow[]; pulled_at: string | null; last_error?: string | null }> {
@@ -426,8 +431,13 @@ Deno.serve(async (req) => {
 
     if (action === "sample") {
       const skus = (Array.isArray(body.skus) ? body.skus : []).map((x) => String(x).trim().slice(0, 60)).filter(Boolean).slice(0, 30);
-      const call = await openMcp();
       let rows: ReturnType<typeof row>[] = [], total: number | null = null; const missing: string[] = [], notChecked: string[] = [];
+      if (!skus.length && body.all === true) {
+        rows = (await pullRecords()).map(row); total = rows.length;
+        await setConn({ last_ok_at: new Date().toISOString(), last_error: null });
+        return json(200, { ok: true, total, rows, missing, not_checked: notChecked, all: true });
+      }
+      const call = await openMcp();
       if (skus.length) {
         const stopAt = Date.now() + 100_000;        // answer before the platform gives up on the request
         for (const sku of skus) {

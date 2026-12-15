@@ -40,7 +40,7 @@ input[type=checkbox]{width:auto} label.inline{display:flex;gap:8px;align-items:c
 details summary{cursor:pointer;color:var(--muted);font-size:14px}
 .switch{display:flex;gap:10px;align-items:center;padding:10px 12px;border:1px solid var(--line);border-radius:8px}
 .switch input{width:20px;height:20px}
-table.fs{border-collapse:collapse;width:100%;font-size:14px} table.fs th,table.fs td{text-align:left;padding:5px 8px;border-bottom:1px solid var(--line);vertical-align:top} table.fs th{color:var(--muted);font-weight:500} .scroll{overflow-x:auto}
+table.fs{border-collapse:collapse;width:100%;font-size:14px} table.fs th,table.fs td{text-align:left;padding:5px 8px;border-bottom:1px solid var(--line);vertical-align:top} table.fs th{color:var(--muted);font-weight:500} .scroll{overflow:auto;max-height:70vh} table.fs thead th{position:sticky;top:0;background:var(--panel,#fff)} table.fs td.chk{color:var(--warn);white-space:nowrap} table.fs td.mono{white-space:nowrap} table.fs tr.flag td{background:rgba(245,158,11,.08)}
 @media (max-width:640px){ .row .btn{flex:1 1 auto} }
 </style>
 </head>
@@ -71,7 +71,7 @@ table.fs{border-collapse:collapse;width:100%;font-size:14px} table.fs th,table.f
     <section class="panel stack" id="fsBox">
       <div class="row"><h2 class="grow">4Seller (inventory and bin locations)</h2><span id="fsPill"></span></div>
       <p class="muted" id="fsText">Checking…</p>
-      <div class="row"><button class="btn primary" id="fsConnect" hidden>Connect 4Seller</button><button class="btn" id="fsSample" hidden>Show a sample</button><button class="btn danger" id="fsDisconnect" hidden>Disconnect</button><span class="msg" id="fsMsg"></span></div>
+      <div class="row"><button class="btn primary" id="fsConnect" hidden>Connect 4Seller</button><button class="btn" id="fsSample" hidden>Show all items</button><button class="btn danger" id="fsDisconnect" hidden>Disconnect</button><span class="msg" id="fsMsg"></span></div>
       <div id="fsOut" class="scroll"></div>
     </section>
 
@@ -232,6 +232,7 @@ table.fs{border-collapse:collapse;width:100%;font-size:14px} table.fs th,table.f
   // The server trades the code for the sign-in and keeps it. This page never sees it.
   const fs = body => call(body, 'chuku-4seller');
   const fsSay = (t, cls) => { $('fsMsg').textContent = t; $('fsMsg').className = 'msg ' + (cls || ''); };
+  let fsRows = [];                              // the inventory rows last read from 4Seller
   function fsRender(s) {
     const on = s.status === 'connected', again = s.status === 'needs_signin';
     $('fsPill').innerHTML = on ? '<span class="pill good">connected</span>' : again ? '<span class="pill bad">needs a new sign-in</span>' : '<span class="pill warn">not connected</span>';
@@ -242,7 +243,7 @@ table.fs{border-collapse:collapse;width:100%;font-size:14px} table.fs th,table.f
         : 'Not connected. Press Connect and sign in on 4Seller\'s own page. After that Chuku can pull SKU, warehouse, bin location and stock by itself. Chuku only reads; it never changes stock.';
     $('fsConnect').hidden = on; $('fsConnect').textContent = again ? 'Connect 4Seller again' : 'Connect 4Seller';
     $('fsSample').hidden = !on; $('fsDisconnect').hidden = !on && !again;
-    if (!on) $('fsOut').innerHTML = '';
+    if (!on) { $('fsOut').innerHTML = ''; fsRows = []; }
     delete $('fsDisconnect').dataset.sure; $('fsDisconnect').textContent = 'Disconnect';     // an unanswered "are you sure" does not stay armed
   }
   async function fsLoad() {
@@ -266,14 +267,57 @@ table.fs{border-collapse:collapse;width:100%;font-size:14px} table.fs th,table.f
       location.href = r.url;
     } catch (e) { fsSay(e.message, 'err'); $('fsConnect').disabled = false; }
   });
+  // Every inventory row from 4Seller, in bin order, with the rows to look at marked: no SKU, no bin (4Seller's
+  // "Default" location is not a bin), or a bin that holds more than one product.
+  const fsNoBin = v => !String(v ?? '').trim() || /^default\b/i.test(String(v).trim());
+  const fsParts = l => String(l).toUpperCase().split(/[^A-Z0-9]+/).filter(Boolean).map(x => /^\d+$/.test(x) ? Number(x) : x);
+  function fsCmp(a, b) {
+    const x = fsParts(a), y = fsParts(b);
+    for (let i = 0; i < Math.max(x.length, y.length); i++) {
+      if (x[i] === undefined) return -1; if (y[i] === undefined) return 1;
+      if (x[i] === y[i]) continue;
+      if (typeof x[i] === 'number' && typeof y[i] === 'number') return x[i] - y[i];
+      if (typeof x[i] !== typeof y[i]) return typeof x[i] === 'number' ? -1 : 1;   // numbers before letters, so the order never loops
+      return x[i] < y[i] ? -1 : 1;
+    }
+    return 0;
+  }
+  function fsShowRows() {
+    const out = $('fsOut');
+    if (!fsRows.length) { out.innerHTML = '<p class="muted">4Seller answered with no inventory rows.</p>'; return; }
+    const sku = x => String(x.sku ?? '').trim(), bin = x => String(x.location ?? '').trim();
+    const inBin = new Map();                    // warehouse + bin -> the different SKUs in it
+    for (const x of fsRows) if (!fsNoBin(x.location)) { const k = String(x.warehouse ?? '') + '|' + bin(x).toUpperCase(); if (!inBin.has(k)) inBin.set(k, new Set()); if (sku(x)) inBin.get(k).add(sku(x)); }
+    const key = v => v.toUpperCase().replace(/[^A-Z0-9]/g, '');   // the same SKU matching the label sorter uses
+    const realBins = new Map();                 // SKU -> its real bins on any row
+    for (const x of fsRows) if (sku(x) && !fsNoBin(x.location)) { const k = key(sku(x)); if (!realBins.has(k)) realBins.set(k, new Set()); realBins.get(k).add(bin(x)); }
+    const rows = fsRows.map(x => {
+      const why = [];
+      if (!sku(x)) why.push('no SKU');
+      // A "Default" row beside a real bin is only a leftover: the label sorter shows the real bin.
+      if (fsNoBin(x.location)) { const b = sku(x) && realBins.get(key(sku(x))); why.push(b ? 'extra row without a bin (slips show ' + [...b].join(', ') + ')' : 'no bin'); }
+      else { const others = [...inBin.get(String(x.warehouse ?? '') + '|' + bin(x).toUpperCase())].filter(k => k !== sku(x)); if (others.length) why.push('bin shared with ' + others.join(', ')); }
+      return { x, why };
+    }).sort((a, b) => (fsNoBin(a.x.location) - fsNoBin(b.x.location)) || fsCmp(bin(a.x), bin(b.x)) || fsCmp(sku(a.x), sku(b.x)));
+    const flagged = rows.filter(r => r.why.length), only = $('fsOnly') ? $('fsOnly').checked : false;
+    const count = t => flagged.filter(r => r.why.some(w => w.startsWith(t))).length;
+    const shown = only ? flagged : rows;
+    out.innerHTML =
+      `<p class="muted">${rows.length} inventory rows. ${count('no SKU')} without a SKU, ${count('no bin')} without a bin, ${count('bin shared')} in a bin shared with another product. ` +
+      `<label><input type="checkbox" id="fsOnly"${only ? ' checked' : ''}> only rows to check</label></p>` +
+      (shown.length
+        ? `<table class="fs"><thead><tr><th>Bin location</th><th>SKU</th><th>Product</th><th>Warehouse</th><th>On hand</th><th>Check</th></tr></thead><tbody>${shown.map(({ x, why }) =>
+            `<tr${why.length ? ' class="flag"' : ''}><td class="mono">${esc(x.location)}</td><td class="mono">${esc(x.sku)}</td><td>${esc(x.product)}</td><td>${esc(x.warehouse)}</td><td class="mono">${esc(x.on_hand)}</td><td class="chk">${esc(why.join('; '))}</td></tr>`).join('')}</tbody></table>`
+        : '<p class="muted">Nothing to check: every row has a SKU and a bin of its own.</p>');
+    $('fsOnly').addEventListener('change', fsShowRows);
+  }
   $('fsSample').addEventListener('click', async () => {
     $('fsSample').disabled = true; fsSay('Reading from 4Seller…');
     try {
-      const r = await fs({ action: 'sample' }), rows = (r.rows || []).slice(0, 25);
-      $('fsOut').innerHTML = rows.length
-        ? `<table class="fs"><thead><tr><th>SKU</th><th>Product</th><th>Warehouse</th><th>Bin location</th><th>On hand</th></tr></thead><tbody>${rows.map(x => `<tr><td class="mono">${esc(x.sku)}</td><td>${esc(x.product)}</td><td>${esc(x.warehouse)}</td><td class="mono">${esc(x.location)}</td><td class="mono">${esc(x.on_hand)}</td></tr>`).join('')}</tbody></table>`
-        : '<p class="muted">4Seller answered with no inventory rows.</p>';
-      fsSay(`${r.total ?? rows.length} inventory rows in 4Seller. Showing the first ${rows.length}.`, 'ok');
+      const r = await fs({ action: 'sample', all: true });
+      fsRows = r.rows || []; fsShowRows();
+      const total = r.total ?? fsRows.length;
+      fsSay(fsRows.length < total ? `4Seller has ${total} inventory rows. Showing the first ${fsRows.length}.` : `All ${fsRows.length} inventory rows from 4Seller, in bin order.`, 'ok');
       fsLoad();
     } catch (e) { fsSay(e.message, 'err'); fsLoad(); }
     $('fsSample').disabled = false;
