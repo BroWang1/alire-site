@@ -8,11 +8,17 @@
 //         It answers from a copy of the bin list kept in this project (table fourseller_bins) and re-reads 4Seller
 //         at most once every 2 minutes, whoever asks. It gives bin codes only (no names, stock or cost), and what the
 //         caller sends is only compared with that copy: it never reaches 4Seller.
+//         With products: ["JIE STAR ...", ...] (names as the slips print them) it also answers, for the names on the
+//         approved match list (table sku_matches), the 4Seller SKU and its bins.
 // Body: { action: "status" }                    is Chuku connected
 //       { action: "start" }                     begin a sign-in; answers the 4Seller address to send the browser to
 //       { action: "finish", code, state }       4Seller sent the browser back with a one-time code; trade it for the sign-in
 //       { action: "sample", skus?: [codes], all?: true }   first rows of the inventory, the rows of the given SKU codes,
 //                                               or with all: every row (names and stock included; signed-in users only)
+//       { action: "matches" }                   the match list, the products on recent slips still without a 4Seller SKU,
+//                                               and 4Seller's SKUs with their names, to choose from
+//       { action: "match_save", items: [{ product, sku }] }   approve matches; sku null = "not in 4Seller"
+//       { action: "match_undo", keys: [name_key] }            put decided products back to waiting (not used until approved again)
 //       { action: "disconnect" }                forget the sign-in
 import { createClient } from "npm:@supabase/supabase-js@2";
 
@@ -339,6 +345,37 @@ async function binsNow(): Promise<Bins> {
   return out;
 }
 
+// ---------- the match list (product name on a slip -> SKU in 4Seller) ----------
+const NAME_MAX = 200;
+// The same product is listed under slightly different names: "Z-JIE STAR Sunflower (X88051)*K", "JIE STAR Sunflower
+// (X88051)*K • 465 Pieces: ...". Left out of the comparison: an X, Y or Z listing code at the front (X-, Y17-, Z3-,
+// but not the X of X-Wing or X-Large), the *K, *N, *C or *Z mark and everything after it, capitals, spaces and
+// punctuation, except what tells sizes apart (1:24, 1.5, S26+). Nothing is guessed beyond that: names that differ in
+// any other way are different products, because a wrong bin is worse than no bin.
+function nameKey(v: unknown): string {
+  let s = String(v ?? "").slice(0, NAME_MAX).normalize("NFKC").replace(/\s+/g, " ").trim();
+  s = s.replace(/^[XYZ]\s?(?:\d{1,2}\s?[-\u2013\u2014]|[-\u2013\u2014](?!\s?(?:wing|large|small|long|ray|men|shaped?|axis)\b))\s?/i, "");
+  const m = s.match(/^(.{6,}?)\s?\*\s?[KNCZ](?![A-Za-z])/i); if (m) s = m[1];
+  return s.toLowerCase().replace(/(?<!\d)[.:\/-]|[.:\/-](?!\d)|[^\p{L}\p{N}.:\/+-]/gu, "");
+}
+type Match = { name_key: string; product: string; slip_sku: string | null; sku: string | null; status: string; note: string | null; decided_by: string | null; decided_at: string | null };
+let matchMem: { read: number; map: Map<string, Match> } | null = null;
+async function readMatches(): Promise<Map<string, Match>> {
+  const map = new Map<string, Match>();
+  for (let from = 0; from < 20_000; from += 1000) {
+    const { data, error } = await admin.from("sku_matches").select("name_key, product, slip_sku, sku, status, note, decided_by, decided_at").order("name_key").range(from, from + 999);
+    if (error) throw new Fail(500, "the match list is not set up (run chuku/sku-matches.sql): " + error.message);
+    for (const r of data ?? []) map.set(r.name_key, r as Match);
+    if ((data ?? []).length < 1000) break;
+  }
+  return map;
+}
+// For the public lookup: remembered for 20 seconds, like the bins.
+async function matchesNow() {
+  if (!matchMem || Date.now() - matchMem.read > 20_000) matchMem = { read: Date.now(), map: await readMatches() };
+  return matchMem.map;
+}
+
 // The request text, or null when it is longer than any real question (the rest is read and thrown away:
 // answering before the whole request has arrived leaves the caller hanging).
 async function readBody(req: Request, max = 100_000): Promise<string | null> {
@@ -368,7 +405,21 @@ Deno.serve(async (req) => {
       const b = await bins();
       const locations: Record<string, string[]> = {}, known: string[] = [];
       for (const sku of asked) { const hit = b.map.get(skuKey(sku)); if (!hit) continue; known.push(sku); if (hit.length) locations[sku] = hit; }
-      return json(200, { ok: true, asked: asked.length, known, locations, as_of: new Date(b.at).toISOString() });
+      // Product names on the approved match list. A problem here never costs the caller the bins above.
+      const matches: Record<string, { sku: string; bins: string[] }> = {}, absent: string[] = [];
+      const names = (Array.isArray(body.products) ? body.products.slice(0, 500) : []).filter((x) => typeof x === "string" && x) as string[];
+      if (names.length) {
+        try {
+          const list = await matchesNow();
+          for (const full of names) {
+            const name = full.slice(0, NAME_MAX), m = list.get(nameKey(name)); if (!m) continue;
+            if (m.status === "none") { absent.push(name); continue; }
+            const hit = m.status === "approved" && m.sku ? b.map.get(skuKey(m.sku)) : undefined;
+            if (hit) matches[name] = { sku: String(m.sku), bins: hit };      // a SKU 4Seller no longer has is not shown
+          }
+        } catch { /* no match list: the slip SKUs still work */ }
+      }
+      return json(200, { ok: true, asked: asked.length, known, locations, matches, absent, as_of: new Date(b.at).toISOString() });
     } catch (e) {
       return json(200, { ok: false, error: e instanceof Fail && e.code === "not_connected" ? "4Seller is not connected" : e instanceof Fail && e.code === "busy" ? "4Seller is being read, try again in a moment" : "4Seller could not be read" });
     }
@@ -451,6 +502,68 @@ Deno.serve(async (req) => {
       }
       await setConn({ last_ok_at: new Date().toISOString(), last_error: null });
       return json(200, { ok: true, total, rows, missing, not_checked: notChecked });
+    }
+
+    if (action === "matches") {
+      const list = await readMatches();
+      // 4Seller's own names, so a person can see what they are approving. Read fresh, as "sample" does.
+      let inventory: { sku: string; product: string; bins: string[] }[] = [], inventoryError: string | null = null;
+      try {
+        const recs = await pullRecords(), names = new Map<string, string>();
+        for (const r of recs) { const k = skuKey(r?.sku); if (k && !names.get(k)) names.set(k, String(r?.productName ?? "").slice(0, 300)); }
+        inventory = shape(recs).map((r) => ({ sku: r.sku, product: names.get(skuKey(r.sku)) ?? "", bins: r.bins }));
+      } catch (e) { inventoryError = String((e as any)?.message ?? e).slice(0, 300); }
+      // Products on recent slips whose SKU 4Seller does not have. Without 4Seller's list that cannot be told.
+      const open = new Map<string, { name_key: string; product: string; slip_skus: string[]; units: number; last_date: string | null }>();
+      if (!inventoryError) {
+        const { data, error } = await admin.rpc("sku_match_candidates", { p_days: 45 });
+        if (error) throw new Fail(500, "the match list is not set up (run chuku/sku-matches.sql): " + error.message);
+        const known = new Set(inventory.map((r) => skuKey(r.sku)));
+        for (const r of data ?? []) {
+          const product = String(r.product ?? ""), key = nameKey(product), slip = String(r.sku ?? "");
+          if (!key || /giveaway/i.test(product) || (slip && known.has(skuKey(slip))) || list.has(key)) continue;
+          const e = open.get(key) ?? { name_key: key, product, slip_skus: [], units: 0, last_date: null }; open.set(key, e);
+          if (slip && !e.slip_skus.includes(slip)) e.slip_skus.push(slip);
+          e.units += Number(r.units) || 0; if (r.last_date && (!e.last_date || r.last_date > e.last_date)) e.last_date = r.last_date;
+        }
+      }
+      return json(200, { ok: true, matches: [...list.values()], open: [...open.values()].sort((a, b) => b.units - a.units), inventory, inventory_error: inventoryError });
+    }
+
+    if (action === "match_save") {
+      const given = Array.isArray(body.items) ? body.items.slice(0, 300) : [];
+      const b = await bins(), now = new Date().toISOString(), rows = new Map<string, Record<string, unknown>>(), unknown: string[] = [];
+      for (const x of given as any[]) {
+        const product = String(x?.product ?? "").trim().slice(0, NAME_MAX), key = nameKey(product), sku = x?.sku == null ? null : String(x.sku).trim().slice(0, 60);
+        if (!key) return json(422, { error: "a product name is missing" });
+        if (sku !== null && !b.map.has(skuKey(sku)) && !unknown.includes(sku)) unknown.push(sku);
+        rows.set(key, { name_key: key, product, sku, status: sku === null ? "none" : "approved", note: null, decided_by: email, decided_at: now });
+      }
+      // The copy can be a few minutes old: a SKU it does not have may have just been added, so ask 4Seller itself.
+      if (unknown.length) {
+        const bad: string[] = [], ask = unknown.filter((x) => skuKey(x)).slice(0, 20), call = ask.length ? await openMcp() : null;
+        for (const sku of unknown) if (!call || !ask.includes(sku) || !records(await call("list_inventory", { sku, pageCurrent: 1, pageSize: 5 })).some((r) => skuKey(r?.sku) === skuKey(sku))) bad.push(sku || "(empty)");
+        if (bad.length) return json(422, { error: "not a SKU in 4Seller: " + bad.join(", ") + ". Nothing was saved." });
+      }
+      if (!rows.size) return json(422, { error: "nothing to save" });
+      // A page opened before someone else decided must not undo that decision without a word.
+      const current = await readMatches(), taken = [...rows.values()].filter((r) => { const m = current.get(String(r.name_key)); return !!m && m.status !== "suggested" && (m.status !== r.status || skuKey(m.sku) !== skuKey(r.sku)); });
+      if (taken.length) return json(409, { error: "already decided: " + taken.map((r) => r.product).join("; ") + ". Press Refresh; to change one, undo it first. Nothing was saved." });
+      const { error } = await admin.from("sku_matches").upsert([...rows.values()], { onConflict: "name_key" });
+      if (error) throw new Fail(500, "could not save the matches: " + error.message);
+      matchMem = null;
+      await log("sku_match_save", { count: rows.size, items: [...rows.values()].slice(0, 50).map((r) => ({ product: r.product, sku: r.sku })) });
+      return json(200, { ok: true, saved: rows.size });
+    }
+
+    if (action === "match_undo") {
+      const keys = (Array.isArray(body.keys) ? body.keys : []).map((x) => String(x)).filter(Boolean).slice(0, 50);
+      if (!keys.length) return json(422, { error: "nothing to undo" });
+      const { data, error } = await admin.from("sku_matches").update({ status: "suggested", note: "check: undone", decided_by: null, decided_at: null }).in("name_key", keys).neq("status", "suggested").select("product, sku");
+      if (error) throw new Fail(500, "could not undo the match: " + error.message);
+      matchMem = null;
+      await log("sku_match_undo", { items: data ?? [] });
+      return json(200, { ok: true, undone: (data ?? []).length });
     }
 
     if (action === "disconnect") {

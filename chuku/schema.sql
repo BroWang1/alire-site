@@ -45,8 +45,10 @@ create table if not exists items (
   qty           int not null default 1,
   price_cents   int not null default 0,
   order_date    date,
-  buyer         text
+  buyer         text,
+  sku           text                   -- as printed on the slip; '' = none printed, null = not known (older rows)
 );
+alter table items add column if not exists sku text;
 create index if not exists items_product_idx on items (shop, product);
 
 create table if not exists allowed_users (
@@ -56,7 +58,7 @@ create table if not exists allowed_users (
 
 -- ---------- one call stores a whole drop ----------
 -- payload: {shop, file_name, page_count, shipments:[{buyer, show_title, order_date, pickup, item_count, total_cents,
---           carrier, tracking, weight_oz, dimensions, slip_pages, items:[{order_number, product, lot, qty, price_cents}]}]}
+--           carrier, tracking, weight_oz, dimensions, slip_pages, items:[{order_number, product, lot, qty, price_cents, sku}]}]}
 create or replace function ingest_batch(payload jsonb)
 returns jsonb
 language plpgsql
@@ -104,11 +106,12 @@ begin
     end if;
     for it in select * from jsonb_array_elements(s->'items') loop
       n_item := n_item + 1;
-      insert into items (shipment_id, shop, order_number, product, lot, qty, price_cents, order_date, buyer)
+      insert into items (shipment_id, shop, order_number, product, lot, qty, price_cents, order_date, buyer, sku)
       values (s_id, payload->>'shop', it->>'order_number', it->>'product', (it->>'lot')::int, coalesce((it->>'qty')::int, 1),
-              coalesce((it->>'price_cents')::int, 0), (s->>'order_date')::date, s->>'buyer')
+              coalesce((it->>'price_cents')::int, 0), (s->>'order_date')::date, s->>'buyer', left(it->>'sku', 60))
       on conflict (order_number) do update set shipment_id = excluded.shipment_id, product = excluded.product, lot = excluded.lot,
-        qty = excluded.qty, price_cents = excluded.price_cents, order_date = excluded.order_date, buyer = excluded.buyer;
+        qty = excluded.qty, price_cents = excluded.price_cents, order_date = excluded.order_date, buyer = excluded.buyer,
+        sku = coalesce(excluded.sku, items.sku);
     end loop;
   end loop;
 
