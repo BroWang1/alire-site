@@ -20,7 +20,7 @@
 body{background:var(--bg);color:var(--fg);font-family:var(--sans);font-size:15px;line-height:1.45;padding-block:24px 48px;padding-inline:max(16px,calc(50% - 520px))}
 h1{font-size:24px;font-weight:600;margin:0} h2{font-size:13px;font-weight:600;margin:0;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
 h3{font-size:17px;font-weight:600;margin:0}
-p{margin:0} .muted{color:var(--muted)} .mono{font-family:var(--mono);font-variant-numeric:tabular-nums}
+p{margin:0} a{color:var(--accent)} .muted{color:var(--muted)} .mono{font-family:var(--mono);font-variant-numeric:tabular-nums}
 .stack{display:flex;flex-direction:column;gap:16px}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px}
 .row{display:flex;flex-wrap:wrap;gap:10px;align-items:center} .grow{flex:1 1 200px;min-width:0}
@@ -36,7 +36,7 @@ input[type=checkbox]{width:auto} label.inline{display:flex;gap:8px;align-items:c
 .pill{display:inline-block;font-size:12px;padding:2px 8px;border-radius:999px;background:var(--accent-soft);color:var(--accent);white-space:nowrap}
 .pill.good{background:var(--good-soft);color:var(--good)} .pill.warn{background:var(--warn-soft);color:var(--warn)} .pill.bad{background:var(--bad-soft);color:var(--bad)}
 .msg{font-size:14px;min-height:1.4em} .err{color:var(--bad)} .ok{color:var(--good)}
-.key{border-left:4px solid var(--accent)} .key.invalid{border-left-color:var(--bad)} .key.unreachable{border-left-color:var(--warn)}
+.key{border-left:4px solid var(--accent)} .key.ok{color:inherit} .key.invalid{border-left-color:var(--bad)} .key.unreachable{border-left-color:var(--warn)}
 details summary{cursor:pointer;color:var(--muted);font-size:14px}
 .switch{display:flex;gap:10px;align-items:center;padding:10px 12px;border:1px solid var(--line);border-radius:8px}
 .switch input{width:20px;height:20px}
@@ -166,30 +166,52 @@ table.fs{border-collapse:collapse;width:100%;font-size:14px} table.fs th,table.f
       const r = await call({ action: 'add', token, scopes, expires_at: $('expires').value || null });
       $('token').value = '';
       $('addMsg').textContent = `Stored. Shop @${r.shop}${r.display_name ? ' (' + r.display_name + ')' : ''}.`; $('addMsg').className = 'msg ok';
+      await call({ action: 'areas', shop: r.shop }, 'chuku-whatnot').catch(() => {});
       await load();
     } catch (e) { $('addMsg').textContent = e.message; $('addMsg').className = 'msg err'; }
     $('addBtn').disabled = false;
   });
 
   // ---------- list ----------
-  let keys = [];
+  let keys = [], wnInfo = {};                   // wnInfo: shop -> { state, count, changed }
+  async function wnLoad(shops) {
+    const out = {};
+    await Promise.all(shops.map(async shop => {
+      const [a, b, c] = await Promise.all([
+        sb.from('wn_catalog_state').select('finished_at, whole_at, result').eq('shop', shop).maybeSingle(),
+        sb.from('wn_products').select('product_id', { count: 'exact', head: true }).eq('shop', shop),
+        sb.from('wn_sku_changes').select('changed_at').eq('shop', shop).in('status', ['done', 'put_back']).order('changed_at', { ascending: false }).limit(1)]);
+      out[shop] = { error: (a.error || b.error || c.error || {}).message || (b.status >= 400 ? 'no answer' : ''), state: a.data, count: b.count, changed: c.data && c.data[0] && c.data[0].changed_at };
+    }));
+    return out;
+  }
   async function load() {
     const { data, error } = await sb.from('shop_keys').select('*, shops(display_name, whatnot_user_id, tz, seller_currency)').is('removed_at', null).order('added_at');
     if (error) { $('keys').innerHTML = `<p class="err">Could not load keys: ${esc(error.message)}</p>`; return; }
     keys = data || [];
     if (!keys.length) { $('keys').innerHTML = '<section class="panel"><p class="muted">No shops connected yet. Add the first one above.</p></section>'; $('addForm').hidden = false; $('toggleAdd').textContent = 'Hide'; return; }
+    wnInfo = await wnLoad(keys.map(k => k.shop)).catch(() => ({}));
     $('keys').innerHTML = keys.map(card).join('');
   }
   function probePills(p) {
     if (!p) return '<span class="pill warn">not probed</span>';
     const ok = v => v === 200;
     return [
-      `<span class="pill ${ok(p.orders) ? 'good' : 'bad'}">orders ${p.orders}</span>`,
-      `<span class="pill ${ok(p.shipments) ? 'good' : 'bad'}">shipments ${p.shipments}</span>`,
+      ...(p.view ? [] : [`<span class="pill ${ok(p.orders) ? 'good' : 'bad'}">orders ${p.orders}</span>`,
+      `<span class="pill ${ok(p.shipments) ? 'good' : 'bad'}">shipments ${p.shipments}</span>`]),
       `<span class="pill ${p.customers === 'yes' ? 'good' : p.customers === 'null' ? 'bad' : 'warn'}">customers ${p.customers}</span>`,
       `<span class="pill ${p.documents === 'yes' ? 'good' : 'warn'}">documents ${p.documents}</span>`,
       `<span class="pill warn">write:shipments unverified until first label</span>`,
     ].join(' ');
+  }
+  // What the shop's key can do right now: seen by asking Whatnot once per area, not by the ticks at "Add".
+  function whatnotBox(k) {
+    const v = k.probe && k.probe.view, w = wnInfo[k.shop] || {}, st = w.state, res = st && st.result;
+    const names = { products: 'listings', orders: 'orders', shipments: 'shipments', shows: 'shows', reports: 'reports' };
+    const pills = k.status !== 'ok' ? '<span class="muted">The token does not work, so this is not known.</span>' : v ? Object.keys(names).map(a => `<span class="pill ${v[a] === 200 ? 'good' : v[a] === 403 ? 'bad' : 'warn'}">${names[a]}: ${v[a] === 200 ? 'yes' : v[a] === 403 ? 'not allowed' : 'no answer (' + esc(v[a]) + ')'}</span>`).join(' ') : '<span class="muted">Press "Check token now" to see it.</span>';
+    const change = (k.scopes || []).includes('write:inventory') ? (w.changed ? `<span class="pill good">SKUs: yes, last on ${fmtDate(w.changed)}</span>` : '<span class="pill warn">SKUs: not used yet</span>') : '<span class="pill warn">SKUs: write:inventory was not ticked when this token was stored</span>';
+    const copy = w.error ? `The listings could not be checked: ${esc(w.error)}.` : st && !st.finished_at ? 'The listings are being read for the first time.' : !st ? 'Listings are read once an hour. Not read yet.' : `${w.count ?? '?'} listings read, last on ${fmtWhen(st.finished_at)}.${st.whole_at ? '' : ' Not all were looked at yet, that goes on every hour.'}${res && res.skus_left ? ` ${res.skus_left} still to look into.` : ''}${res && res.error ? ' Last problem: ' + esc(res.error) : ''}`;
+    return `<div class="stack" style="gap:8px"><h2>Whatnot</h2><div class="row"><span>Can view</span>${pills}</div><div class="row"><span>Can change</span>${change}</div><p class="muted">${copy} <a href="/tool/chuku/skus/">Listings that need a SKU</a></p></div>`;
   }
   function card(k) {
     const sh = k.shops || {};
@@ -203,6 +225,7 @@ table.fs{border-collapse:collapse;width:100%;font-size:14px} table.fs th,table.f
         <div>${statusPill}</div>
       </div>
       <div class="row">${probePills(k.probe)}</div>
+      ${whatnotBox(k)}
       ${missing.length ? `<p class="err">Missing permissions for the daily labels: ${missing.join(', ')}. Make a new token with them and use Replace.</p>` : ''}
       <p class="muted">Last checked ${fmtWhen(k.last_checked_at)}${k.last_error ? ' · ' + esc(k.last_error) : ''} · last sync ${fmtWhen(k.last_sync_at)}</p>
 
@@ -223,6 +246,7 @@ table.fs{border-collapse:collapse;width:100%;font-size:14px} table.fs th,table.f
       </div>
       <details><summary>Replace token</summary>
         <div class="row" style="margin-top:8px"><input type="password" class="newtoken grow" placeholder="new wn_pat_tk_… for @${esc(k.shop)}" autocomplete="off"><button class="btn doReplace">Store new token</button></div>
+        <label class="inline" style="margin-top:8px"><input type="checkbox" class="canSku" ${(k.scopes || []).includes('write:inventory') ? 'checked' : ''}> I ticked write:inventory for the new token (it lets Chuku change SKUs)</label>
       </details>
     </section>`;
   }
@@ -241,14 +265,18 @@ table.fs{border-collapse:collapse;width:100%;font-size:14px} table.fs th,table.f
       } else if (btn.classList.contains('check')) {
         btn.disabled = true; say('Checking with Whatnot…');
         const r = await call({ action: 'check', key_id: id });
-        say(r.status === 'ok' ? 'Token works.' : `Token ${r.status} (HTTP ${r.http}).`, r.status === 'ok' ? 'ok' : 'err');
-        await load();
+        let areas = ''; if (r.status === 'ok') await call({ action: 'areas', shop: keys.find(k => k.id === id).shop }, 'chuku-whatnot').catch(x => { areas = x.message; });
+        await load();                            // draws the card again, so the message goes on the new one
+        const m = document.querySelector(`section.key[data-id="${id}"] [data-msg]`);
+        if (m) { m.textContent = r.status !== 'ok' ? `Token ${r.status} (HTTP ${r.http}).` : areas ? `Token works, but what it can view could not be checked: ${areas}` : 'Token works.'; m.className = 'msg ' + (r.status === 'ok' && !areas ? 'ok' : 'err'); }
       } else if (btn.classList.contains('replace')) {
         sec.querySelector('details').open = true; sec.querySelector('.newtoken').focus();
       } else if (btn.classList.contains('doReplace')) {
         const token = sec.querySelector('.newtoken').value.trim(); if (!token) { say('Paste the new token first.', 'err'); return; }
         btn.disabled = true; say('Checking with Whatnot…');
-        await call({ action: 'replace', key_id: id, token });
+        const had = (keys.find(k => k.id === id).scopes || []).filter(s => s !== 'write:inventory');
+        await call({ action: 'replace', key_id: id, token, scopes: sec.querySelector('.canSku').checked ? [...had, 'write:inventory'] : had });
+        await call({ action: 'areas', shop: keys.find(k => k.id === id).shop }, 'chuku-whatnot').catch(() => {});
         say('Token replaced.', 'ok'); await load();
       } else if (btn.classList.contains('remove')) {
         if (!sec.querySelector('.confirmRemove')) {

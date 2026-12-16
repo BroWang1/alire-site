@@ -19,7 +19,7 @@
 *{box-sizing:border-box} html,body{margin:0} [hidden]{display:none!important}
 body{background:var(--bg);color:var(--fg);font-family:var(--sans);font-size:16px;line-height:1.45;padding-block:20px 56px;padding-inline:max(14px,calc(50% - 360px))}
 h1{font-size:24px;font-weight:600;margin:0} h2{font-size:13px;font-weight:600;margin:12px 0 0;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
-h3{font-size:16px;font-weight:600;margin:0;overflow-wrap:anywhere} p{margin:0} .muted{color:var(--muted)} .mono{font-family:var(--mono)} small{font-size:14px}
+h3{font-size:16px;font-weight:600;margin:0;overflow-wrap:anywhere} p{margin:0} a{color:var(--accent)} .muted{color:var(--muted)} .mono{font-family:var(--mono)} small{font-size:14px}
 .stack{display:flex;flex-direction:column;gap:12px} .row{display:flex;flex-wrap:wrap;gap:10px;align-items:center} .grow{flex:1 1 200px;min-width:0}
 .nav{gap:6px} .nav a{color:var(--fg);text-decoration:none;padding:8px 14px;border-radius:8px;border:1px solid var(--line-strong);background:var(--panel);font-weight:500;font-size:15px} .nav a.on{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;display:flex;flex-direction:column;gap:10px}
@@ -27,7 +27,7 @@ h3{font-size:16px;font-weight:600;margin:0;overflow-wrap:anywhere} p{margin:0} .
 .btn{appearance:none;border:1px solid var(--line-strong);background:var(--panel);color:var(--fg);font:inherit;font-weight:500;padding:10px 14px;min-height:44px;border-radius:8px;cursor:pointer}
 .btn:hover{border-color:var(--accent)} .btn.primary{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)} .btn:disabled{opacity:.5;cursor:default}
 input{font:inherit;padding:10px 12px;border:1px solid var(--line-strong);border-radius:8px;background:var(--panel);color:var(--fg);width:100%}
-:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+p[tabindex]{outline:none} :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .bar{position:sticky;top:0;z-index:2;background:var(--bg);padding-block:8px;flex-wrap:nowrap} .msg{font-size:15px;min-height:1.4em} .err{color:var(--bad)} .ok{color:var(--good)} .warn{color:var(--warn)}
 .pick{display:flex;gap:10px;align-items:center;text-align:left;width:100%;border:1px solid var(--line);background:none;color:inherit;font:inherit;padding:8px;border-radius:8px;min-height:64px} button.pick{cursor:pointer} button.pick:hover{border-color:var(--accent)}
 .pick.on{border-color:var(--accent);background:var(--accent-soft)} .pick img,.pick .noimg{width:48px;height:48px;flex:none;border-radius:6px;border:1px solid var(--line);object-fit:cover;background:#fff} .pick .noimg{background:var(--bg)}
@@ -56,9 +56,9 @@ input{font:inherit;padding:10px 12px;border:1px solid var(--line-strong);border-
   const say = (t, cls) => { $('msg').textContent = t; $('msg').className = 'msg ' + (cls || ''); };
   const key = v => String(v ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
   const day = v => v ? new Date(v.slice(0, 10) + 'T12:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) : '';
-  async function call(body) {
-    const { data, error } = await sb.functions.invoke('chuku-4seller', { body });
-    if (error) { let why = error.message; try { const r = await error.context.json(); if (r && r.error) why = r.error; } catch {} throw new Error(why); }
+  async function call(body, fn = 'chuku-4seller') {
+    const { data, error } = await sb.functions.invoke(fn, { body });
+    if (error) { let why = error.message, code = ''; try { const r = await error.context.json(); if (r && r.error) { why = r.error; code = r.code; } } catch {} throw Object.assign(new Error(why), { code }); }
     if (data && data.error) throw new Error(data.error);
     return data;
   }
@@ -102,7 +102,7 @@ input{font:inherit;padding:10px 12px;border:1px solid var(--line-strong);border-
     const head = `<div><h3>${esc(e.title || e.product)}</h3>${otherName(e) ? `<small class="warn">On the slip: <b>${esc(e.product)}</b></small><br>` : ''}<small class="muted">${e.units ? `${e.units} unit${e.units === 1 ? '' : 's'} on recent slips, newest ${esc(day(e.last_date))}` : 'From older slips'}</small>${e.slip_sku ? `<br><small class="warn">The slip prints ${e.slip_sku === '?' ? 'a SKU' : `<b class="mono">${esc(e.slip_sku)}</b>`}, which 4Seller does not have. If it is a bundle (a set), do not pick a single product: tell the person who runs Chuku.</small>` : ''}</div>`;
     if (e.saved !== undefined) {
       const x = e.saved && bySku.get(key(e.saved));
-      card.innerHTML = head + `<p class="ok">${e.saved === null ? 'Saved: this one never has a SKU.' : 'Saved.'}</p>${x ? `<div class="pick">${face(x)}</div>` : e.saved ? `<p class="mono">${esc(e.saved)}</p>` : ''}${e.saved ? `<small class="muted">Now put <b class="mono">${esc(e.saved)}</b> on this product in Whatnot too${e.slip_sku ? ` in place of ${e.slip_sku === '?' ? 'the SKU it has now' : esc(e.slip_sku)}` : ''}.</small>` : ''}<div class="row"><button class="btn" data-do="undo">Undo</button></div>`;
+      card.innerHTML = head + `<p class="ok">${e.saved === null ? 'Saved: this one never has a SKU.' : 'Saved.'}</p>${x ? `<div class="pick">${face(x)}</div>` : e.saved ? `<p class="mono">${esc(e.saved)}</p>` : ''}${e.saved ? `<small class="muted">Now put <b class="mono">${esc(e.saved)}</b> on this product in Whatnot too${e.slip_sku ? ` in place of ${e.slip_sku === '?' ? 'the SKU it has now' : esc(e.slip_sku)}` : ''}.${wnTodo ? ' If its listing was found, there is a button for it further down.' : ''}</small>` : ''}<div class="row"><button class="btn" data-do="undo">Undo</button></div>`;
     } else if (guess && !e.open) {
       card.innerHTML = head + `<small class="${/^check/i.test(e.note || '') ? 'warn' : 'muted'}">${/^check/i.test(e.note || '') ? 'Only a guess, please look closely:' : 'We think it is this one:'}</small><div class="pick">${face(guess)}</div><div class="row"><button class="btn primary" data-do="yes">Yes, that is it</button><button class="btn" data-do="open">No, pick another</button></div>`;
     } else if (!e.open) card.innerHTML = head + '<div class="row"><button class="btn primary" data-do="open">Find its SKU</button></div>';
@@ -120,11 +120,45 @@ input{font:inherit;padding:10px 12px;border:1px solid var(--line-strong);border-
   }
   // Already has its SKU, but Whatnot does not: only to read.
   const todoCard = e => `<section class="card"><div><h3>${esc(e.title)}</h3><small class="muted">${e.units} unit${e.units === 1 ? '' : 's'} on recent slips, newest ${esc(day(e.last_date))}</small></div><p>${e.slip_sku ? `In Whatnot, change ${e.slip_sku === '?' ? 'its SKU' : `<span class="mono">${esc(e.slip_sku)}</span>`} to` : 'In Whatnot, add'} <b class="mono">${esc(e.sku)}</b></p></section>`;
+  // For the owner: the real listings on Whatnot, of every shop with a key, that should get another SKU. The server checks
+  // everything again at the press, so this list may be an hour old.
+  let wnList = [], wnTodo = null;              // wnTodo: null = not for this person, or 4Seller could not be read
+  const wnLoad = async () => {
+    if (!wnTodo) return;
+    const late = new Promise((_, no) => setTimeout(() => no(new Error('no answer in time. Press Refresh in a moment.')), 20000));
+    await Promise.race([wn({ action: 'sku_plan' }), late]).then(p => wnRender(p, wnTodo), e => { wnList = []; $('wn').innerHTML = `<section class="card"><p class="warn">The listings on Whatnot could not be checked: ${esc(e.message)}</p></section>${wnTodo.map(todoCard).join('')}`; });
+  };
+  const wn = body => call(body, 'chuku-whatnot'), has = v => v ? `<b class="mono">${esc(v)}</b>` : 'no SKU';
+  function wnDraw(card) {
+    const e = wnList[card.dataset.w], x = bySku.get(key(e.done ? e.now : e.sku));
+    const link = /^https:\/\/www\.whatnot\.com\//.test(e.url || '') ? ` <a href="${esc(e.url)}" target="_blank" rel="noopener">Open in Whatnot</a>` : '';
+    const head = `<div><h3>${esc(e.title)}</h3><small class="muted">@${esc(e.shop)}${e.qty ? `, ${e.qty} in stock there` : ''}</small>${link ? `<small>${link}</small>` : ''}</div>`;
+    const product = x ? `<div class="pick">${face(x)}</div>` : '', two = (act, yes) => `<div class="row"><button class="btn primary" data-w-do="${act}">${yes}</button><button class="btn" data-w-do="no">Cancel</button></div>`;
+    const care = (e.kind === 'differs' ? `<p class="warn">4Seller has ${has(e.current)} too, so the one on Whatnot may be right.</p>` : e.kind === 'replace' ? `<p class="warn">4Seller does not show ${has(e.current)}. If it is a bundle (a set), do not change it: add it to the bundle list on the Keys page first.</p>` : '') +
+      (e.other ? `<p class="${e.care ? 'warn' : 'muted'}">The SKU was picked for: <b>${esc(e.product)}</b>.${e.extra ? ` This title also says: <b>${esc(e.extra)}</b>` : ' This title says less.'}</p>` : '');
+    card.innerHTML = head + (e.done
+      ? (e.ask ? `<p tabindex="-1">Change it back in <b>@${esc(e.shop)}</b> from ${has(e.now)} to ${has(e.old)}?</p>` + two('back', 'Yes, put it back')
+        : `<p tabindex="-1" class="${e.sure && !e.stale && !e.backing ? 'ok' : 'warn'}">${e.backing ? `Not sure if it was put back on Whatnot. Open it there and look.` : !e.sure ? `Not sure if ${has(e.now)} arrived on Whatnot. Open it there and look.` : `${e.stale ? `${has(e.now)} is not the picked SKU for this product any more, but Whatnot still has it.` : `Whatnot now has ${has(e.now)}.`}`} Before: ${has(e.old)}.</p><div class="row"><button class="btn" data-w-do="ask">Put it back</button></div>`)
+      : e.kind === 'options' ? `<p>This listing has several options, and each needs its own SKU. Change it in Whatnot.</p>`
+      : e.ask ? `${product}<p tabindex="-1">Change this listing in <b>@${esc(e.shop)}</b> from ${has(e.current)} to ${has(e.sku)}?</p>${care}${two('put', 'Yes, put it on Whatnot')}`
+      : `${product}<p>Whatnot has ${has(e.current)}.</p>${care}<div class="row"><button class="btn${e.care ? '' : ' primary'}" data-w-do="ask">Put ${esc(e.sku)} on Whatnot</button></div>`);
+  }
+  function wnRender(plan, todo) {
+    const box = $('wn'); if (!box) return;
+    const order = { add: 0, replace: 1, differs: 2, options: 3 }, seen = new Set(plan.seen), rest = todo.filter(e => !seen.has(nameKey(e.title)));
+    plan.done.sort((a, b) => (b.stale || b.backing || !b.sure) - (a.stale || a.backing || !a.sure));
+    wnList = plan.list.sort((a, b) => order[a.kind] - order[b.kind] || a.title.localeCompare(b.title)).concat(plan.done.map(c => ({ id: c.id, shop: c.shop, title: c.title, old: c.old_sku, now: c.new_sku, sku: c.new_sku, sure: c.sure, stale: c.stale, backing: c.backing, done: true })));
+    const open = wnList.filter(e => !e.done), part = (title, list) => list.length ? `<h2>${title}</h2>${list.map(e => `<section class="card" data-w="${wnList.indexOf(e)}"></section>`).join('')}` : '';
+    const notes = plan.shops.map(s => s.error ? `@${s.shop}: the listings could not all be read (${s.error}).` : s.read_at ? '' : `@${s.shop}: the listings were not read yet. That happens once an hour.`).concat(plan.shops.map(s => s.read_at && s.unread ? `@${s.shop}: ${s.unread} listing${s.unread === 1 ? ' is' : 's are'} still to be read. That goes on every hour.` : s.read_at && !s.whole && !s.error ? `@${s.shop}: not all listings were looked at yet. That goes on every hour.` : '')).filter(Boolean);
+    box.innerHTML = (notes.length ? `<section class="card">${notes.map(n => `<p class="warn">${esc(n)}</p>`).join('')}</section>` : '') + part(`Still to update in Whatnot (${open.length})`, open) +
+      (rest.length ? `<h2>Change these in Whatnot yourself (${rest.length})</h2>${rest.map(todoCard).join('')}` : '') + part('Changed on Whatnot', wnList.filter(e => e.done)) + (plan.done_left ? `<p class="muted">${plan.done_left} more from the last 7 days.</p>` : '');
+    for (const c of box.querySelectorAll('.card[data-w]')) wnDraw(c);
+  }
   function render(done, todo, checked) {
     const card = (e, i) => `<section class="card" data-i="${i}"></section>`, part = (title, list) => list.length ? `<h2>${title}</h2>${list.map(e => card(e, items.indexOf(e))).join('')}` : '';
     const open = items.filter(e => e.saved === undefined), guess = e => e.guess && bySku.has(key(e.guess));
     const old = done.map(d => ({ product: d.product, units: 0, saved: d.sku, was: true })); items.push(...old);
-    $('list').innerHTML = (open.length ? part(`Need a SKU (${open.filter(e => !guess(e)).length})`, open.filter(e => !guess(e))) + part(`Only need a yes (${open.filter(guess).length})`, open.filter(guess)) : `<section class="card"><p>${checked ? 'No product is waiting for an answer.' : 'No product with an empty SKU is waiting. 4Seller could not be read just now, so wrong SKUs are not checked.'}</p></section>`) + (todo.length ? `<h2>Still to update in Whatnot (${todo.length})</h2>${todo.map(todoCard).join('')}` : '') + part('You answered in the last 7 days', old);
+    $('list').innerHTML = (open.length ? part(`Need a SKU (${open.filter(e => !guess(e)).length})`, open.filter(e => !guess(e))) + part(`Only need a yes (${open.filter(guess).length})`, open.filter(guess)) : `<section class="card"><p>${checked ? 'No product is waiting for an answer.' : 'No product with an empty SKU is waiting. 4Seller could not be read just now, so wrong SKUs are not checked.'}</p></section>`) + `<div class="stack" id="wn">${todo.length ? `<h2>Still to update in Whatnot (${todo.length})</h2>${todo.map(todoCard).join('')}` : ''}</div>` + part('You answered in the last 7 days', old);
     for (const c of document.querySelectorAll('.card[data-i]')) draw(c);
   }
 
@@ -133,28 +167,49 @@ input{font:inherit;padding:10px 12px;border:1px solid var(--line-strong);border-
     if (busy) return; busy = true; $('list').inert = true; $('refresh').disabled = true; say(doing);
     try { say(await fn() || '', 'ok'); } catch (e) { say(e.message, 'err'); }
     busy = false; $('list').inert = false; $('refresh').disabled = false;
-    if (card) card.querySelector('button').focus();
+    if (card) ((card.isConnected && (card.querySelector('p[tabindex]') || card.querySelector('button'))) || $('refresh')).focus();
   }
   const load = () => work('Reading the list and 4Seller…', async () => {
     const r = await call({ action: 'sku_list' });
     $('nav').hidden = !r.owner; items = r.items; inv = r.inventory; bySku = new Map(inv.map(x => [key(x.sku), x]));
-    render(r.done, r.todo || [], r.checked !== false); showWanted(!!r.inventory_error);
+    wnList = []; wnTodo = r.owner && !r.inventory_error ? r.todo || [] : null; render(r.done, r.todo || [], r.checked !== false); showWanted(!!r.inventory_error);
+    await wnLoad();
     if (r.inventory_error) throw new Error('4Seller could not be read just now, so there is nothing to pick from. Press Refresh in a moment.');
   });
   $('refresh').addEventListener('click', load);
+  $('list').addEventListener('keydown', ev => { if (ev.repeat && (ev.key === 'Enter' || ev.key === ' ') && ev.target.matches('[data-w-do]')) ev.preventDefault(); });      // a key held down is one press
   $('signOut').addEventListener('click', () => window.ChukuGate.signOut());
   $('list').addEventListener('input', ev => { if (!ev.target.matches('[data-q]')) return; const c = ev.target.closest('.card'); items[c.dataset.i].typed = ev.target.value; hits(c); });
   $('list').addEventListener('click', ev => {
+    const c = ev.target.closest('.card[data-w]'), b = ev.target.closest('button'); if (!c || !b) return;
+    const e = wnList[c.dataset.w], act = b.dataset.wDo;
+    if (act === 'ask' || act === 'no') { e.ask = act === 'ask'; e.askedAt = Date.now(); wnDraw(c); (c.querySelector('p[tabindex]') || c.querySelector('button')).focus(); }
+    else if (Date.now() - e.askedAt < 700) return;             // the second half of a double press is not a yes
+    else if (act === 'put') work('Changing it on Whatnot…', async () => {
+      e.ask = false;
+      try {
+        const r = await wn({ action: 'sku_put', shop: e.shop, product_id: e.product_id, sku: e.sku, expected: e.current, title: e.title, sure: !!e.care });
+        Object.assign(e, { done: true, sure: true, id: r.id, old: r.old, now: r.sku }); wnDraw(c);
+        if (r.already) { c.innerHTML = `<h3>${esc(e.title)}</h3><p class="ok" tabindex="-1">Whatnot already had ${has(r.sku)}. Nothing was changed.</p>`; return ''; }
+        return `Done. Whatnot now has ${r.sku}. The next orders will print it.`;
+      } catch (x) { await wnLoad(); throw x; }               // shows what is true now, also a change nobody is sure about
+    }, c);
+    else if (act === 'back') work('Putting it back…', async () => {
+      e.ask = false; let r; try { r = await wn({ action: 'sku_back', id: e.id }); } catch (x) { await wnLoad(); throw x; }
+      c.innerHTML = `<h3>${esc(e.title)}</h3><p class="ok" tabindex="-1">Put back. Whatnot now has ${has(r.sku)}.</p>`; return 'Put back.';
+    }, c);
+  });
+  $('list').addEventListener('click', ev => {
     const c = ev.target.closest('.card[data-i]'), b = ev.target.closest('button'); if (!c || !b) return;
     const e = items[c.dataset.i], act = b.dataset.do;
-    const save = sku => work('Saving…', async () => { await call({ action: 'sku_save', product: e.product, sku }); e.saved = sku; e.open = false; draw(c); return sku ? `Saved ${sku}. The label sorter shows its bin the next time the PDF is dropped.` : 'Saved.'; }, c);
+    const save = sku => work('Saving…', async () => { await call({ action: 'sku_save', product: e.product, sku }); e.saved = sku; e.open = false; draw(c); await wnLoad(); return sku ? `Saved ${sku}. The label sorter shows its bin the next time the PDF is dropped.` : 'Saved.'; }, c);
     if (b.dataset.sku) { e.chosen = b.dataset.sku; hits(c); c.querySelector('[data-do=save]').focus(); }
     else if (act === 'open') { e.open = true; draw(c); c.querySelector('[data-q]').focus(); }
     else if (act === 'close') { e.open = false; draw(c); c.querySelector('button').focus(); }
     else if (act === 'yes') save(bySku.get(key(e.guess)).sku);
     else if (act === 'save') save(bySku.get(key(e.chosen)).sku);
     else if (act === 'none') save(null);
-    else if (act === 'undo') work('Undoing…', async () => { await call({ action: 'sku_undo', product: e.product }); delete e.saved; e.guess = null; e.chosen = null; e.typed = ''; e.open = false; draw(c); return 'Undone.'; }, c);
+    else if (act === 'undo') work('Undoing…', async () => { await call({ action: 'sku_undo', product: e.product }); delete e.saved; e.guess = null; e.chosen = null; e.typed = ''; e.open = false; draw(c); await wnLoad(); const k = nameKey(e.product), n = wnList.filter(w => w.done && w.stale && nameKey(w.title) === k).length; if (n) throw new Error(`Undone here. Whatnot still has the SKU on ${n} listing${n === 1 ? '' : 's'}: see "Changed on Whatnot" further down.`); return 'Undone.'; }, c);
   });
   window.ChukuGate.ready(({ email }) => { $('whoEmail').textContent = email; load(); });
 })();
