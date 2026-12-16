@@ -23,6 +23,7 @@ h3{font-size:16px;font-weight:600;margin:0;overflow-wrap:anywhere} p{margin:0} .
 .stack{display:flex;flex-direction:column;gap:12px} .row{display:flex;flex-wrap:wrap;gap:10px;align-items:center} .grow{flex:1 1 200px;min-width:0}
 .nav{gap:6px} .nav a{color:var(--fg);text-decoration:none;padding:8px 14px;border-radius:8px;border:1px solid var(--line-strong);background:var(--panel);font-weight:500;font-size:15px} .nav a.on{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;display:flex;flex-direction:column;gap:10px}
+.card{scroll-margin-top:72px} .card.wanted{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
 .btn{appearance:none;border:1px solid var(--line-strong);background:var(--panel);color:var(--fg);font:inherit;font-weight:500;padding:10px 14px;min-height:44px;border-radius:8px;cursor:pointer}
 .btn:hover{border-color:var(--accent)} .btn.primary{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)} .btn:disabled{opacity:.5;cursor:default}
 input{font:inherit;padding:10px 12px;border:1px solid var(--line-strong);border-radius:8px;background:var(--panel);color:var(--fg);width:100%}
@@ -63,6 +64,26 @@ input{font:inherit;padding:10px 12px;border:1px solid var(--line-strong);border-
   }
 
   let items = [], inv = [], bySku = new Map();
+  // Opened from the label sorter with a product in the link (#p=name). The sign-in email opens this page again without it,
+  // so the name is kept on this device for an hour, until the list is shown.
+  let want = '';
+  try { const m = location.hash.match(/^#p=(.+)$/); if (m) { want = decodeURIComponent(m[1]).slice(0, 300); history.replaceState(null, '', location.pathname); } } catch {}
+  try { if (want) localStorage.setItem('skus.want', JSON.stringify({ p: want, at: Date.now() })); else { const w = JSON.parse(localStorage.getItem('skus.want') || 'null'); if (w && Date.now() - w.at < 3600000) want = String(w.p); } } catch {}
+  // The same as nameKey in the chuku-4seller function: one product can have several spellings on the slips.
+  function nameKey(v) {
+    let s = String(v ?? '').slice(0, 200).normalize('NFKC').replace(/\s+/g, ' ').trim();
+    s = s.replace(/^[XYZ]\s?(?:\d{1,2}\s?[-\u2013\u2014]|[-\u2013\u2014](?!\s?(?:wing|large|small|long|ray|men|shaped?|axis)\b))\s?/i, '');
+    const m = s.match(/^(.{6,}?)\s?\*\s?[KNCZ](?![A-Za-z])/i); if (m) s = m[1];
+    return s.toLowerCase().replace(/(?<!\d)[.:\/-]|[.:\/-](?!\d)|[^\p{L}\p{N}.:\/+-]/gu, '');
+  }
+  // Found by the name on the slip only: e.title can be the name of another product in the same order.
+  function showWanted(again) {                 // again: 4Seller could not be read, so the same product is opened on the next Refresh
+    if (!want) return; if (!again) try { localStorage.removeItem('skus.want'); } catch {}
+    const k = nameKey(want), i = items.findIndex(e => nameKey(e.product) === k), c = i < 0 ? null : document.querySelector(`.card[data-i="${i}"]`);
+    if (!c) { $('list').insertAdjacentHTML('afterbegin', `<section class="card"><h3>${esc(want)}</h3><p class="warn">This product is not on the list now. Someone may have just answered it, or its order has not come in from Whatnot yet, which can take up to 3 hours: press Refresh later. Orders older than 45 days are not listed.</p></section>`); return; }
+    const e = items[i]; if (!again) want = ''; if (e.saved === undefined && !(e.guess && bySku.get(key(e.guess)))) { e.open = true; draw(c); }
+    c.classList.add('wanted'); c.scrollIntoView({ block: 'start' });
+  }
   const binText = x => x.parts ? x.parts.map(p => p.bins.join(' or ') || 'no bin').join(' + ') : x.bins.join(', ') || 'no bin yet';
   const face = x => `${x.image ? `<img src="${esc(x.image)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : '<i class="noimg"></i>'}<span>${esc(x.product || '(no name)')}<br><small class="mono">${esc(x.sku)}</small> <small class="muted">Bin ${esc(binText(x))}</small></span>`;
   const words = s => String(s).toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(w => w.length > 1);
@@ -74,9 +95,11 @@ input{font:inherit;padding:10px 12px;border:1px solid var(--line-strong);border-
     return inv.map(x => ({ x, n: new Set(words(x.product).filter(w => own.has(w) && w.length > 2)).size })).filter(o => o.n).sort((a, b) => b.n - a.n).map(o => o.x);
   }
 
+  // Whatnot's title is usually the slip's name, sometimes longer. When it is something else, the slip's name is shown too.
+  const otherName = e => { const a = nameKey(e.title), b = nameKey(e.product); return !!a && !!b && !a.startsWith(b) && !b.startsWith(a); };
   function draw(card) {
     const e = items[card.dataset.i], guess = e.guess && bySku.get(key(e.guess));
-    const head = `<div><h3>${esc(e.title || e.product)}</h3><small class="muted">${e.units ? `${e.units} unit${e.units === 1 ? '' : 's'} on recent slips, newest ${esc(day(e.last_date))}` : 'From older slips'}</small>${e.slip_sku ? `<br><small class="warn">The slip prints ${e.slip_sku === '?' ? 'a SKU' : `<b class="mono">${esc(e.slip_sku)}</b>`}, which 4Seller does not have. If it is a bundle (a set), do not pick a single product: tell the person who runs Chuku.</small>` : ''}</div>`;
+    const head = `<div><h3>${esc(e.title || e.product)}</h3>${otherName(e) ? `<small class="warn">On the slip: <b>${esc(e.product)}</b></small><br>` : ''}<small class="muted">${e.units ? `${e.units} unit${e.units === 1 ? '' : 's'} on recent slips, newest ${esc(day(e.last_date))}` : 'From older slips'}</small>${e.slip_sku ? `<br><small class="warn">The slip prints ${e.slip_sku === '?' ? 'a SKU' : `<b class="mono">${esc(e.slip_sku)}</b>`}, which 4Seller does not have. If it is a bundle (a set), do not pick a single product: tell the person who runs Chuku.</small>` : ''}</div>`;
     if (e.saved !== undefined) {
       const x = e.saved && bySku.get(key(e.saved));
       card.innerHTML = head + `<p class="ok">${e.saved === null ? 'Saved: this one never has a SKU.' : 'Saved.'}</p>${x ? `<div class="pick">${face(x)}</div>` : e.saved ? `<p class="mono">${esc(e.saved)}</p>` : ''}${e.saved ? `<small class="muted">Now put <b class="mono">${esc(e.saved)}</b> on this product in Whatnot too${e.slip_sku ? ` in place of ${e.slip_sku === '?' ? 'the SKU it has now' : esc(e.slip_sku)}` : ''}.</small>` : ''}<div class="row"><button class="btn" data-do="undo">Undo</button></div>`;
@@ -115,7 +138,7 @@ input{font:inherit;padding:10px 12px;border:1px solid var(--line-strong);border-
   const load = () => work('Reading the list and 4Seller…', async () => {
     const r = await call({ action: 'sku_list' });
     $('nav').hidden = !r.owner; items = r.items; inv = r.inventory; bySku = new Map(inv.map(x => [key(x.sku), x]));
-    render(r.done, r.todo || [], r.checked !== false);
+    render(r.done, r.todo || [], r.checked !== false); showWanted(!!r.inventory_error);
     if (r.inventory_error) throw new Error('4Seller could not be read just now, so there is nothing to pick from. Press Refresh in a moment.');
   });
   $('refresh').addEventListener('click', load);

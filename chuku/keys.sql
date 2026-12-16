@@ -109,3 +109,14 @@ revoke all on function drop_shop_token(bigint)        from public, anon, authent
 grant execute on function store_shop_token(bigint, text) to service_role;
 grant execute on function read_shop_token(bigint)        to service_role;
 grant execute on function drop_shop_token(bigint)        to service_role;
+
+-- For the label sorter (public page): which of these shops have a key here. A shop with a key gets the choices for a
+-- product with no SKU. Answers only with names it was asked about, never with a key or anything else about it.
+-- An expired key still counts; only removing the key on the Keys page turns the choices off.
+create or replace function shops_with_key(p_shops text[])
+returns text[] language sql stable security definer set search_path = public as $$
+  select coalesce(array_agg(distinct lower(k.shop)), '{}') from shop_keys k
+   where k.removed_at is null and lower(k.shop) in (select lower(x) from unnest(p_shops[1:20]) x);
+$$;
+revoke all on function shops_with_key(text[]) from public;
+grant execute on function shops_with_key(text[]) to anon, authenticated;

@@ -69,9 +69,10 @@ td.num,th.num{text-align:right;font-family:var(--mono);font-variant-numeric:tabu
 tr.photoRow td{background:var(--bg);padding:10px}
 .photos{display:flex;flex-wrap:wrap;align-items:flex-start;gap:10px;color:var(--muted);font-size:13px}
 .photos img{max-width:min(100%,320px);max-height:320px;border-radius:8px;border:1px solid var(--line);background:#fff;display:block}
-.photos figure.qr{margin:0;display:flex;flex-direction:column;gap:6px;width:190px}
-.photos figure.qr img{width:190px;height:190px}
-.photos a{color:var(--accent)}
+.photos .choice{display:flex;flex-direction:column;align-items:flex-start;gap:8px;width:230px;padding:12px;border:1px solid var(--line);border-radius:8px;background:var(--panel)}
+.photos .choice b{color:var(--fg);font-size:14px}
+.photos .choice img{width:160px;height:160px}
+.photos .choice .btn{text-decoration:none}
 tr.group td{background:var(--accent-soft);font-weight:600;border-top:1px solid var(--line-strong)}
 tr.group td .pile{font-weight:400;color:var(--muted);margin-left:8px}
 td.user{font-family:var(--mono);font-size:13px}
@@ -139,6 +140,7 @@ td.user{font-family:var(--mono);font-size:13px}
     <p class="status" id="status"></p>
     <p class="status" id="stored"></p>
     <p class="status" id="locNote"></p>
+    <p class="status" id="shopNote"></p>
     <p class="status" id="disclosure" hidden>Slip data from each PDF you drop (shop, buyer usernames, products, SKUs, prices, tracking numbers; no addresses) is stored by the operator of this tool.</p>
   </section>
 
@@ -153,7 +155,7 @@ td.user{font-family:var(--mono);font-size:13px}
     <div id="notes" class="stack" style="gap:8px"></div>
     <details id="countBox" open>
       <summary style="cursor:pointer;font-weight:600">Product count (units to pull)</summary>
-      <p class="status" id="photoHint" hidden style="margin-top:6px">Click an underlined product to see its photo. A product with no SKU shows a QR code to scan instead. Click anywhere else to close it. Hold ⌘ (Mac) or Ctrl while clicking to keep several open.</p>
+      <p class="status" id="photoHint" hidden style="margin-top:6px">Click an underlined product to see its photo. <span id="choiceHint" hidden>A product with no SKU shows what to do about it. </span>Click anywhere else to close it. Hold ⌘ (Mac) or Ctrl while clicking to keep several open.</p>
       <div class="opts" style="margin-top:8px">
         <span style="color:var(--muted)">Order this list and the printed count page by:</span>
         <label><input type="radio" name="countOrder" id="countByUnits" value="units" checked> most units first</label>
@@ -176,7 +178,7 @@ td.user{font-family:var(--mono);font-size:13px}
     <p><b>Shelf locations.</b> When slip rows print a SKU under the order number, the product count shows the bin location for that SKU, read from the 4Seller inventory (the bins that hold stock; the list is re-read from 4Seller every 2 minutes at most). Where there is no shelf to show it says why: “no SKU” (the slip printed none), “no shelf” (4Seller has the SKU but no bin, or only its “Default” location) or “not in 4Seller”. If no product can be looked up, or 4Seller cannot be read, the count shows how many boxes hold each product instead.</p>
     <p><b>No SKU, or the wrong one.</b> Some slips print no SKU, or one that 4Seller does not have. If the product’s name is on the approved match list (Chuku Keys page), the count shows the bin of the matching 4Seller SKU and marks it “no SKU on slip” or “SKU mismatch”. A slip SKU that 4Seller does have is always used as it is, and nothing is matched by guessing.</p>
     <p><b>Bundles.</b> A bundle’s SKU on the bundle list (Chuku Keys page) shows the bin of every item in it, joined with a plus: “C-1-01 + C-1-02” means take from both. Bins with a comma between them hold the same product, so any one of them will do.</p>
-    <p><b>Photos.</b> A product whose SKU has a photo in 4Seller or in the Lark SKU table is underlined in the product count. Click it to see the photo; click anywhere else to close it; hold ⌘ or Ctrl while clicking to keep several open. A product whose slip printed no SKU opens a QR code to scan instead, also when the count shows boxes. The count can be ordered by shelf location in place of most units first, on screen and on the printed count page: shelves in order (B-1-01, B-1-03, B-2-01 ...), then the products with no shelf to show. The 4Seller photo is shown when there is one, otherwise the Lark photo. Photos are loaded as soon as the PDF is read, so a click shows them at once: 4Seller photos from 4Seller's image server, Lark photos from a copy in this site's own storage. Shelf locations come from 4Seller only.</p>
+    <p><b>Photos.</b> A product whose SKU has a photo in 4Seller or in the Lark SKU table is underlined in the product count. Click it to see the photo; click anywhere else to close it; hold ⌘ or Ctrl while clicking to keep several open. A product whose slip printed no SKU opens two choices instead, also when the count shows boxes: find its SKU (it is in 4Seller already; needs a sign-in) or make a new SKU (the Lark form). Only shops with a Whatnot key on the Chuku Keys page get these choices, and giveaways never do. The count can be ordered by shelf location in place of most units first, on screen and on the printed count page: shelves in order (B-1-01, B-1-03, B-2-01 ...), then the products with no shelf to show. The 4Seller photo is shown when there is one, otherwise the Lark photo. Photos are loaded as soon as the PDF is read, so a click shows them at once: 4Seller photos from 4Seller's image server, Lark photos from a copy in this site's own storage. Shelf locations come from 4Seller only.</p>
     <p><b>An old count page</b> at the front of a PDF you already sorted is left out, and a fresh one is made.</p>
     <p>Every slip’s own item total is compared with the rows read from it. A box where they differ is flagged, never dropped.</p>
   </section>
@@ -440,7 +442,8 @@ td.user{font-family:var(--mono);font-size:13px}
     const ctb = $('countTable').querySelector('tbody'); ctb.innerHTML = '';
     const showLoc = loc.status === 'ok';
     $('countCol3').textContent = showLoc ? 'Location' : 'Boxes';
-    $('photoHint').hidden = !counts.some(canOpen);
+    $('photoHint').hidden = !counts.some(canOpen); $('choiceHint').hidden = !counts.some(c => choicesFor(c).length);
+    $('shopNote').textContent = counts.some(bare) && (state.keyed === 'error' || (loc.status === 'error' && state.keyed instanceof Set && state.keyed.size)) ? 'Could not check the products with no SKU, so they show no choices. Drop the PDF again to retry.' : '';
     for (const c of counts) {
       const tr = document.createElement('tr');
       const locCell = showLoc
@@ -449,7 +452,7 @@ td.user{font-family:var(--mono);font-size:13px}
       tr.innerHTML = `<td class="num">${c.units}</td><td></td>${locCell}`;
       const cell = tr.children[1];
       if (canOpen(c)) {
-        const b = document.createElement('button'); b.type = 'button'; b.className = 'pname'; b.textContent = c.product; b.title = hasPhoto(c) ? 'Show photo' : 'Show QR code';
+        const b = document.createElement('button'); b.type = 'button'; b.className = 'pname'; b.textContent = c.product; b.title = hasPhoto(c) ? 'Show photo' : 'Show what to do';
         b.setAttribute('aria-expanded', 'false');
         b.addEventListener('click', e => togglePhoto(c, tr, e.metaKey || e.ctrlKey || e.shiftKey));
         cell.appendChild(b);
@@ -469,7 +472,8 @@ td.user{font-family:var(--mono);font-size:13px}
     for (const s of shipments) {
       const seen = new Set();
       for (const it of s.items) {
-        const c = m.get(it.product) || { product: it.product, units: 0, boxes: 0, skus: [] };
+        const c = m.get(it.product) || { product: it.product, units: 0, boxes: 0, skus: [], shops: [] };
+        if (s.head && s.head.shop && !c.shops.includes(s.head.shop.toLowerCase())) c.shops.push(s.head.shop.toLowerCase());
         c.units += it.qty; if (!seen.has(it.product)) { c.boxes++; seen.add(it.product); }
         if (it.sku && !c.skus.includes(it.sku)) c.skus.push(it.sku);
         m.set(it.product, c);
@@ -582,7 +586,7 @@ td.user{font-family:var(--mono);font-size:13px}
       next = () => {
         // The server checks 500 SKUs at most. Past that it is not sure that 4Seller lacks a slip's SKU, so no matches then.
         setLocations(b.locations, b.known, [], skus.length > 500 ? {} : b.matches, b.absent, b.photos, b.bundles); loc.asOf = Date.parse(b.as_of) || 0;
-        if (!skus.length && !loc.match.size) loc = noLoc('off');      // nothing on these slips could be looked up: the count keeps its boxes
+        if (!skus.length && !loc.match.size) { const absent = loc.absent; loc = noLoc('off'); loc.absent = absent; }      // nothing on these slips could be looked up: the count keeps its boxes
       };
     }
     catch (e) { const note = String((e && e.message) || e); next = () => { loc = noLoc('error', note); }; }
@@ -630,14 +634,40 @@ td.user{font-family:var(--mono);font-size:13px}
   }
   const hasPhoto = c => photoSources(c).length > 0;
   const shotImg = u => { const im = new Image(); im.decoding = 'async'; im.referrerPolicy = 'no-referrer'; im.src = u; return im; };
-  // A QR code to scan, shown under a product that has no shelf to show, by the reason. "no SKU" is known from the slip
-  // alone, so its code shows whatever the shelf lookup did; reasons that need 4Seller's answer wait for it.
-  const QR_CODES = {
-    'no SKU': { img: 'qr-no-sku.png', text: 'No SKU on the packing slip. Scan to add this product to the Lark SKU table, or ',
-                link: 'https://tsg0jd8vmu0x.sg.larksuite.com/share/base/form/shrlgB64UpEfnKTMSaleloUa7mc', linkText: 'open the form' },
+  // What to do about a product whose slip printed no SKU and that is not on the match list. Only for shops with a Whatnot
+  // key on the Chuku Keys page (state.keyed: their names, 'error' when that could not be asked, undefined until answered).
+  // Showing a choice is no permission: the Missing SKUs page has its own sign-in, the Lark form its own setting.
+  const CHOICES = {
+    find: { title: 'Find its SKU', text: 'For a product 4Seller already has. Pick it from the list. You need to sign in.', label: 'Open the list', 
+            href: c => '/tool/chuku/skus/#p=' + encodeURIComponent(nameSent(c.product).replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '')) },
+    make: { title: 'Make a new SKU', text: 'For a new product. Fill in the Lark form, here or on a phone by scanning the code.', label: 'Open the form', img: 'qr-no-sku.png',
+            href: () => 'https://tsg0jd8vmu0x.sg.larksuite.com/share/base/form/shrlgB64UpEfnKTMSaleloUa7mc' },
   };
-  const qrFor = c => ((loc.status === 'ok' || !(c.skus || []).length) && !locOf(c).length && QR_CODES[!(c.skus || []).length && !matchOf(c) ? 'no SKU' : whyNoLoc(c)]) || null;
-  const canOpen = c => hasPhoto(c) || !!qrFor(c);
+  // Giveaways never get a SKU.
+  const bare = c => !(c.skus || []).length && !matchOf(c) && !/giveaway/i.test(c.product);
+  // None until the match list has been read: a product on it already has its SKU, and must not get a second one.
+  // A product a person already marked as not in 4Seller has nothing to find there.
+  const choicesFor = c => !bare(c) || loc.status === 'loading' || loc.status === 'error' || !(state.keyed instanceof Set) || !c.shops.some(x => state.keyed.has(x)) ? []
+    : loc.absent.has(nameSent(c.product)) ? [CHOICES.make] : [CHOICES.find, CHOICES.make];
+  async function loadShops(seq) {
+    const forState = state, shops = [...new Set(state.shipments.map(s => s.head && s.head.shop && s.head.shop.toLowerCase()).filter(Boolean))].slice(0, 20);
+    if (!CHUKU_URL || !CHUKU_KEY || !shops.length) return;
+    for (let i = 0; i < 2 && !(forState.keyed instanceof Set); i++) {
+      const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 15000);
+      try {
+        const r = await fetch(CHUKU_URL.replace(/\/$/, '') + '/rest/v1/rpc/shops_with_key', {
+          method: 'POST', headers: { 'Content-Type': 'application/json', apikey: CHUKU_KEY, Authorization: 'Bearer ' + CHUKU_KEY },
+          body: JSON.stringify({ p_shops: shops }), signal: ctl.signal,
+        });
+        const b = await r.json(); if (!r.ok || !Array.isArray(b)) throw new Error('HTTP ' + r.status);
+        forState.keyed = new Set(b);
+      } catch (e) { forState.keyed = 'error'; }
+      clearTimeout(timer);
+    }
+    if (state !== forState || seq !== dropSeq) return;
+    const said = status.textContent; render(); status.textContent = said;   // keep what the page was saying ("Download started", ...)
+  }
+  const canOpen = c => hasPhoto(c) || choicesFor(c).length > 0;
   const PHOTO_TTL = 10 * 60 * 1000;             // a new PDF drop asks again for answers older than this, so a photo replaced in Lark shows up
   const PHOTO_KEEP = 6 * 3600 * 1000;           // a click uses the remembered answer for this long, with no wait on Lark
   const photoFresh = (k, ttl) => { const h = photoCache.get(skuKey(k)); return !!h && Date.now() - h.at < ttl; };
@@ -695,13 +725,13 @@ td.user{font-family:var(--mono);font-size:13px}
     tr.after(row); tr.photoRow = row;
     const btn = tr.querySelector('.pname'); if (btn) btn.setAttribute('aria-expanded', 'true');
     const box = row.querySelector('.photos');
-    const qr = qrFor(c); let fig = null;
-    if (qr) {
-      fig = document.createElement('figure'); fig.className = 'qr';
-      const im = document.createElement('img'); im.src = qr.img; im.alt = 'QR code to scan';
-      const cap = document.createElement('figcaption'); cap.textContent = qr.text;
-      if (qr.link) { const a = document.createElement('a'); a.href = qr.link; a.target = '_blank'; a.rel = 'noopener'; a.textContent = qr.linkText || 'open the form'; cap.append(a, '.'); }
-      fig.append(im, cap); box.appendChild(fig);
+    let fig = null;                             // the first choice: photos go before it
+    for (const ch of choicesFor(c)) {
+      const d = document.createElement('div'), t = document.createElement('b'), p = document.createElement('span'), a = document.createElement('a');
+      d.className = 'choice'; t.textContent = ch.title; p.textContent = ch.text;
+      a.className = 'btn'; a.href = ch.href(c); a.target = '_blank'; a.rel = 'noopener'; a.textContent = ch.label;
+      d.append(t, p, a); if (ch.img) { const im = document.createElement('img'); im.src = ch.img; im.alt = 'QR code of the form'; d.append(im); }
+      box.appendChild(d); fig = fig || d;
     }
     if (!hasPhoto(c)) return;
     const again = ' Click the product again to retry. ';
@@ -1008,7 +1038,7 @@ td.user{font-family:var(--mono);font-size:13px}
       state = read; loc = noLoc('off'); replaced(); replacedP = new Promise(r => { replaced = r; });
       if (!state.shipments.length) { status.textContent = 'No Whatnot packing slips found in this PDF. It needs slip pages that start with “Whatnot Packing Slip”.'; return; }
       render();
-      locPromise = loadLocations(seq);
+      locPromise = loadLocations(seq); loadShops(seq);
       if (CHUKU_URL) {
         const pl = chukuPayload();
         chukuLog('sorter_drop', { file: state.name, pages: state.pageCount, shipments: state.shipments.length, items: pl.shipments.reduce((a, s) => a + s.items.length, 0), pickups: state.shipments.filter(x => x.pickup).length }, pl.shop);
