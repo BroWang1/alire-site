@@ -276,9 +276,9 @@ async function intake(): Promise<Intake> {
       const v = shopField ? f[shopField.field_name] : null;
       const shops = [...new Set((Array.isArray(v) ? v.map(flat) : flat(v).split(/[,，;；、]/)).map(shopKeyOf).filter(Boolean))] as string[];
       const sku = text(F_SKU).slice(0, 80), names = [text(F_TITLE), text(F_NAME)].filter(Boolean); all.push({ sku, names });
-      if (!shops.length || !r.record_id) continue;
       const ms = (t: unknown) => { const n = Number(t) || 0; return n && n < 1e12 ? n * 1000 : n; }, created = ms(r.created_time), changed = ms(r.last_modified_time);
       if (!created) throw new Fail(502, "Lark did not say when the products were added");
+      if (!shops.length || !r.record_id) continue;
       items.push({ record_id: String(r.record_id), sku, title: names[0] ?? "", names, shops, weight: text(F_LB).slice(0, 20),
         expected: text(found.expected[0]).slice(0, 40), received: text(found.received[0]).slice(0, 40), notes: text(found.notes[0]).slice(0, 600), created,
         images: (Array.isArray(f[F_IMG]) ? f[F_IMG] : []).filter((a: any) => a?.file_token).map((a: any) => ({ token: String(a.file_token), name: String(a.name ?? ""), tmp: String(a.tmp_url ?? "") })),
