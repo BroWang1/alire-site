@@ -334,7 +334,10 @@ async function photoKeys(images: SkuImage[]): Promise<{ pics: Pic[]; error: stri
 type Person = { name: string; hours: string; id: string | null };
 const say = (content: string) => ({ tag: "div", text: { tag: "plain_text", content } });
 const safe = (v: string) => v.replace(/[^\p{L}\p{N}\p{Extended_Pictographic} ,.:;|•–-]/gu, (c) => `&#${c.codePointAt(0)};`);
+const EVERYONE: Person = { name: "all", hours: "", id: "all" };      // Lark's own "@all", which needs nobody's id
+const tagged = (chat: Chat): Person[] => chat.ping_all ? [EVERYONE, ...chat.people] : chat.people;
 function tagLine(people: Person[], tags: boolean): unknown[] {
+  if (!tags) people = people.filter((p) => p.id !== "all");         // as plain text it would reach nobody
   if (!people.length) return [];
   if (!tags || !people.some((p) => p.id)) return [say(people.map((p) => `@${p.name}${p.hours ? ` (${p.hours})` : ""}`).join("  "))];
   return [{ tag: "div", text: { tag: "lark_md", content: people.map((p) => `${p.id ? `<at id=${p.id}></at>` : "@" + safe(p.name)}${p.hours ? ` (${safe(p.hours)})` : ""}`).join("  ") } }];
@@ -350,8 +353,8 @@ function difference(it: Item): string {
 const logLines = (it: Item, photos: boolean) => [`日期 Date: ${dayText(it.created || Date.now())}`, `物品 / Item: ${it.title.slice(0, 300)}`, `SKU: ${it.sku}`, `应到数量 Expected qty: ${it.expected || "-"}`, `实际入库数 Actual received: ${it.received || "-"}`,
   `差异说明 Discrepancy notes: ${difference(it)}`, `重量 Weight: ${it.weight ? it.weight + " lb" : "-"}`, "经手人 Handled by: BOT", `清晰照片 Clear photos: ${photos ? "(见下方 / see below)" : it.images.length ? "在 Lark 里 / in Lark" : "没有 / none yet"}`].join("\n");
 // The whole message; when Lark itself refuses it, the same without photos in it, and at last without tags.
-async function postLog(url: string, it: Item, people: Person[], { pics, error }: Awaited<ReturnType<typeof photoKeys>>, note = ""): Promise<{ bad: Bad | null; photo: string | null }> {
-  const tagged = people.some((p) => p.id);
+async function postLog(url: string, it: Item, people: Person[], { pics, error }: Awaited<ReturnType<typeof photoKeys>>, note = ""): Promise<{ bad: Bad | null; photo: string | null; tag: string | null }> {
+  const anyTag = people.some((p) => p.id); let tag: string | null = null;
   const make = (shown: boolean, tags: boolean) => {
     const links = pics.filter((p) => p.link && !(shown && p.key)).map((p) => p.link!);
     return card("【入库登记 / Inbound Log】", note ? "grey" : "blue", [...(note ? [say(note)] : []), say(logLines(it, links.length > 0 || (shown && pics.some((p) => p.key)))),
@@ -360,12 +363,14 @@ async function postLog(url: string, it: Item, people: Person[], { pics, error }:
       { tag: "hr" }, say("请用上面的 SKU 上架到 Whatnot\nPlease add this to Whatnot with the SKU above."), ...tagLine(people, tags)]);
   };
   let photo = error, bad = await post(url, make(true, true));
+  // Refused: find out whether it was the tag or the photo, and leave out only that.
+  if (bad?.sure && !bad.wait && anyTag) { const why = bad.why; bad = await post(url, make(true, false)); if (!bad) tag = why; }
   if (bad?.sure && !bad.wait && pics.some((p) => p.key)) { const why = bad.why; bad = await post(url, make(false, true)); if (!bad) photo ??= why; }
-  if (bad?.sure && !bad.wait && tagged) bad = await post(url, make(false, false));
-  return { bad, photo };
+  if (bad?.sure && !bad.wait && anyTag) { const why = bad.why; bad = await post(url, make(false, false)); if (!bad) tag = why; }
+  return { bad, photo, tag };
 }
 
-type Chat = { shop: string; name: string; wn_shop: string | null; hook_hint: string | null; auto_on: boolean; on_since: string | null; people: Person[]; next_try_at: string | null };
+type Chat = { shop: string; name: string; wn_shop: string | null; hook_hint: string | null; auto_on: boolean; on_since: string | null; people: Person[]; ping_all: boolean; next_try_at: string | null };
 const chatOf = async (shop: unknown): Promise<Chat> => { const c = must(await admin.from("inbound_chats").select("*").eq("shop", shopKeyOf(shop)).maybeSingle(), "could not read the shop"); if (!c) throw new Fail(404, "that shop is not set up. Press Refresh."); return c as Chat; };
 async function hookOf(shop: string): Promise<string> { const url = must(await admin.rpc("inbound_hook_get", { p_shop: shop }), "could not read the vault"); if (!url) throw new Fail(409, "no chat is connected for this shop"); return String(url); }
 const setChat = async (shop: string, patch: Record<string, unknown>) => { must(await admin.from("inbound_chats").update(patch).eq("shop", shop), "could not save the shop"); };
@@ -385,13 +390,13 @@ async function sendOne(chat: Chat, url: string, it: Item, by: string, again: any
     id = must<any[]>({ data, error }, "could not note the message")![0].id;
   }
   const mine = (q: any) => q.eq("id", id).eq("sent_at", row.sent_at);      // only what this call wrote down
-  const { bad, photo } = await postLog(url, it, chat.people, pics);
+  const { bad, photo, tag } = await postLog(url, it, tagged(chat), pics);
   if (bad?.sure) {                                                     // not in the chat: as if it was never tried
     if (again) { const { id: _, ...was } = again; must(await mine(admin.from("inbound_posts").update(was)), "could not note the message"); } else must(await mine(admin.from("inbound_posts").delete()), "could not note the message");
     throw new Fail(502, `"${it.title.slice(0, 80)}" was not sent. ${bad.why}`, bad.wait);
   }
   must(await mine(admin.from("inbound_posts").update({ status: bad ? "unsure" : "sent" })), "could not note the message");
-  await setChat(chat.shop, { last_sent_at: row.sent_at, photo_error: photo });
+  await setChat(chat.shop, { last_sent_at: row.sent_at, photo_error: photo, tag_error: tag });
   return bad ? "unsure" : "sent";
 }
 
@@ -447,7 +452,7 @@ async function checkListings(chat: Chat, url: string, { items, all }: Intake, po
   if (!tell.length || hour < 9 || hour >= 19 || !await stillOn()) return 0;                // the others are said on the next run in the day
   const part = tell.slice(0, 12);
   for (const t of part) must(await admin.from("inbound_posts").update({ told: [...(t.p.told ?? []), t.p.listing] }).eq("id", t.p.id), "could not note the check");
-  const make = (tags: boolean) => card("核对 SKU / SKU check", "orange", [say(part.map((t) => t.line).join("\n")), ...buttons(part.filter((t) => t.url).slice(0, 5).map((t, i, a) => ({ text: a.length > 1 ? `Listing ${i + 1}` : "Open the listing", url: t.url! }))), ...tagLine(chat.people, tags)]);
+  const make = (tags: boolean) => card("核对 SKU / SKU check", "orange", [say(part.map((t) => t.line).join("\n")), ...buttons(part.filter((t) => t.url).slice(0, 5).map((t, i, a) => ({ text: a.length > 1 ? `Listing ${i + 1}` : "Open the listing", url: t.url! }))), ...tagLine(tagged(chat), tags)]);
   let bad = await post(url, make(true)); if (bad?.sure && !bad.wait) bad = await post(url, make(false));
   if (bad?.sure) { for (const t of part) await admin.from("inbound_posts").update({ told: t.p.told ?? [] }).eq("id", t.p.id); throw new Fail(502, "The SKU check message was not sent. " + bad.why); }
   return part.length;
@@ -557,6 +562,7 @@ async function inbound(action: string, body: any, email: string): Promise<Record
     await setChat(chat.shop, { auto_on: true, ...(chat.auto_on ? {} : { on_since: new Date().toISOString() }), next_try_at: null, last_error: null }); await note("inbound_switch", { shop: chat.shop, on: true }, email);
     return { ok: true, old: chat.auto_on ? 0 : items.filter((i) => i.shops.includes(chat.shop) && !had.has(i.record_id)).length };
   }
+  if (action === "inbound_ping_all") { await setChat(chat.shop, { ping_all: body.on === true, tag_error: null }); await note("inbound_ping_all", { shop: chat.shop, on: body.on === true }, email); return { ok: true }; }
   if (action === "inbound_retry") { await setChat(chat.shop, { next_try_at: null }); return { ok: true }; }
   if (action === "inbound_disconnect") { must(await admin.rpc("inbound_hook_set", { p_shop: chat.shop, p_url: null, p_email: null }), "could not forget the link"); await note("inbound_disconnect", { shop: chat.shop }, email); return { ok: true }; }
   if (action === "inbound_forget") {                                   // a shop added by mistake: only once its chat is disconnected
@@ -566,9 +572,9 @@ async function inbound(action: string, body: any, email: string): Promise<Record
   if (action === "inbound_test") {
     const { items } = await intake().catch(() => ({ items: [] as Item[] })), pics = items.filter((i) => i.images.length).at(-1)?.images ?? [...(await skuMap()).values()].filter((r) => r.images.length).at(-1)?.images ?? [];
     const it: Item = { record_id: "", sku: "TOY-XX-0000", title: "Example toy", names: [], shops: [], weight: "1.2", expected: "50", received: "48", notes: "", images: pics.slice(0, 1), created: Date.now(), settled: true };
-    const { bad, photo } = await postLog(await hookOf(chat.shop), it, chat.people, await photoKeys(it.images), "只是测试，不用处理 / ONLY A TEST, nothing to do");
+    const { bad, photo, tag } = await postLog(await hookOf(chat.shop), it, tagged(chat), await photoKeys(it.images), "只是测试，不用处理 / ONLY A TEST, nothing to do");
     if (bad) throw new Fail(502, bad.why);
-    await setChat(chat.shop, { photo_error: photo, last_error: null, next_try_at: null }); return { ok: true, photo };
+    await setChat(chat.shop, { photo_error: photo, tag_error: tag, last_error: null, next_try_at: null }); return { ok: true, photo, tag };
   }
   if (action === "inbound_send") {
     const { items } = await intake(), it = items.find((i) => i.record_id === body.record_id && i.shops.includes(chat.shop));
