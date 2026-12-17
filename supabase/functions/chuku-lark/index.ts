@@ -99,32 +99,49 @@ function flat(v: any): string {
 }
 
 // ---- shelf locations and photos by SKU (the two actions open without sign-in) ----
+// The older list: every product from before the internal master. It only gives shelves and photos, and says what is not new.
 const SKU_BASE = "S7m7bso5DaFEyDsX4lZlPuwugpd", SKU_TABLE = "tblsi49Ofp4iR1Ra";
+// Each shop's own sheet. items: the tab Lark fills about once an hour with the master's products for that shop (read-only
+// copy, so a product gets a new row id when it comes back). people: its Assistants tab.
+type Sheet = { base: string; items: string; people: string };
+const SHEETS: Record<string, Sheet> = { shopbluefish: { base: SKU_BASE, items: "tblI9lRsYM8S58iJ", people: "tblqkweAC9wV8mHA" } };
 const F_SKU = "SKU编码 SKU Code", F_LOC = "库位 Locations", F_IMG = "商品图片 Product Image";
 const skuKey = (v: unknown) => String(v ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");   // TOY-BK0141-A = TOY-BK-0141-A
 type SkuImage = { token: string; name: string; tmp: string };   // tmp: Lark's own "give me a temporary link" address for this file
-type SkuRow = { shelves: string[]; images: SkuImage[] };
+type SkuRow = { shelves: string[]; images: SkuImage[]; older: SkuImage[] };   // older: photos of the older list, when a shop's sheet has its own
 let skuCache: { map: Map<string, SkuRow>; until: number } | null = null;
 async function skuMap(): Promise<Map<string, SkuRow>> {
   if (skuCache && Date.now() < skuCache.until) return skuCache.map;
-  const map = new Map<string, SkuRow>(); let pt = ""; let n = 0, sawSku = false, sawLoc = false;
-  for (let i = 0; i < 20; i++) {
-    const res = await lark(`/open-apis/bitable/v1/apps/${SKU_BASE}/tables/${SKU_TABLE}/records?page_size=500${pt ? "&page_token=" + encodeURIComponent(pt) : ""}`);
-    if (res.code !== 0) throw new Error(`Lark did not return the SKU table (${res.code ?? res.http}: ${res.msg ?? ""})`);
-    for (const r of res.data?.items ?? []) {
-      n++; if (F_SKU in (r.fields ?? {})) sawSku = true; if (F_LOC in (r.fields ?? {})) sawLoc = true;
-      const k = skuKey(flat(r.fields?.[F_SKU])); if (!k) continue;
-      const row = map.get(k) ?? { shelves: [], images: [] };
-      for (const x of flat(r.fields?.[F_LOC]).split(/[,，;；、\s]+/).map((x) => x.trim()).filter(Boolean)) if (!row.shelves.includes(x)) row.shelves.push(x);
-      const att = r.fields?.[F_IMG];
-      for (const a of Array.isArray(att) ? att : []) if (a?.file_token && !row.images.some((im) => im.token === a.file_token)) row.images.push({ token: String(a.file_token), name: String(a.name ?? ""), tmp: String(a.tmp_url ?? "") });
-      map.set(k, row);
+  const read = async (base: string, table: string, strict: boolean) => {
+    const map = new Map<string, SkuRow>(); let pt = ""; let n = 0, sawSku = false, sawLoc = false;
+    for (let i = 0; i < 40; i++) {
+      const res = await lark(`/open-apis/bitable/v1/apps/${base}/tables/${table}/records?page_size=500${pt ? "&page_token=" + encodeURIComponent(pt) : ""}`);
+      if (res.code !== 0) throw new Error(`Lark did not return the SKU table (${res.code ?? res.http}: ${res.msg ?? ""})`);
+      for (const r of res.data?.items ?? []) {
+        n++; if (F_SKU in (r.fields ?? {})) sawSku = true; if (F_LOC in (r.fields ?? {})) sawLoc = true;
+        const k = skuKey(flat(r.fields?.[F_SKU])); if (!k) continue;
+        const row = map.get(k) ?? { shelves: [], images: [], older: [] };
+        for (const x of flat(r.fields?.[F_LOC]).split(/[,，;；、\s]+/).map((x) => x.trim()).filter(Boolean)) if (!row.shelves.includes(x)) row.shelves.push(x);
+        const att = r.fields?.[F_IMG];
+        for (const a of Array.isArray(att) ? att : []) if (a?.file_token && !row.images.some((im) => im.token === a.file_token)) row.images.push({ token: String(a.file_token), name: String(a.name ?? ""), tmp: String(a.tmp_url ?? "") });
+        map.set(k, row);
+      }
+      if (!res.data?.has_more) break; pt = res.data.page_token ?? ""; if (!pt) break;
     }
-    if (!res.data?.has_more) break; pt = res.data.page_token ?? ""; if (!pt) break;
+    // A column renamed in Lark must not look like "no shelves anywhere": say so, and the sorter keeps its Boxes column.
+    if (strict && n && (!sawSku || !sawLoc)) throw new Error(`the SKU table has no "${!sawSku ? F_SKU : F_LOC}" column (renamed in Lark?)`);
+    return map;
+  };
+  // All at the same time. The label sorter waits 30 s at most, so a shop's sheet that takes over 8 s is left out this time.
+  const t0 = Date.now(), sheets = Object.entries(SHEETS).map(([shop, t]) => ({ shop, got: read(t.base, t.items, false).catch((e) => e as Error) }));
+  const map = await read(SKU_BASE, SKU_TABLE, true); let whole = true;
+  const late = new Promise<Error>((r) => setTimeout(() => r(new Error("too slow")), Math.max(0, 8000 - (Date.now() - t0))));
+  for (const { shop, got } of sheets) {                                // the newer word on a product, where it has one
+    const rows = await Promise.race([got, late]);
+    if (!(rows instanceof Map)) { whole = false; console.error(`the sheet of ${shop} could not be read for the label sorter:`, String(rows?.message ?? rows)); continue; }      // the older list still works
+    for (const [k, row] of rows) { const was = map.get(k); map.set(k, { shelves: row.shelves.length ? row.shelves : was?.shelves ?? [], images: row.images.length ? row.images : was?.images ?? [], older: row.images.length ? [...(was?.images ?? []), ...(was?.older ?? [])] : was?.older ?? [] }); }
   }
-  // A column renamed in Lark must not look like "no shelves anywhere": say so, and the sorter keeps its Boxes column.
-  if (n && (!sawSku || !sawLoc)) throw new Error(`the SKU table has no "${!sawSku ? F_SKU : F_LOC}" column (renamed in Lark?)`);
-  skuCache = { map, until: Date.now() + 5 * 60 * 1000 };   // Lark is asked for the table at most once every 5 minutes
+  skuCache = { map, until: Date.now() + (whole ? 5 : 1) * 60 * 1000 };   // Lark is asked for the tables at most once every 5 minutes
   return map;
 }
 // Links that open the given attachment files without a Lark sign-in. Lark's links are valid for 24 hours; each one is
@@ -239,7 +256,7 @@ async function photoUrls(images: SkuImage[]): Promise<{ urls: Map<string, string
   return { urls, err, storage, copied };
 }
 
-// ---- Inbound Log messages: a product added with the Lark form, posted in the inventory chat of every shop ticked on it ----
+// ---- Inbound Log messages: a product added with the master's Lark form, posted in the inventory chat of every shop ticked on it ----
 const admin = createClient(SUPABASE_URL, SERVICE_KEY);
 class Fail extends Error { constructor(public status: number, message: string, public wait = true) { super(message); } }      // wait: not about one product, so the others would fail too
 const must = <T>(r: { data: T | null; error: { message: string } | null }, what: string): T | null => { if (r.error) throw new Fail(500, `${what} (is chuku/inbound.sql run?): ${r.error.message}`); return r.data; };
@@ -252,42 +269,63 @@ const ASKED = {
   notes: { label: "Discrepancy notes", re: /discrepanc|差异/i },
 };
 const shopKeyOf = (v: unknown) => String(v ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
-type Item = { record_id: string; sku: string; title: string; names: string[]; shops: string[]; weight: string; expected: string; received: string; notes: string; images: SkuImage[]; created: number; settled: boolean };
-type Intake = { items: Item[]; all: { sku: string; names: string[] }[]; found: Record<string, string[]>; choices: string[]; people: Map<string, string> };
-// Every product in the SKU table that names a shop, and what the form asks. Anything that cannot be read is an error:
-// half a table must not look like "these products are gone".
-async function intake(): Promise<Intake> {
-  const at = `/open-apis/bitable/v1/apps/${SKU_BASE}/tables/${SKU_TABLE}`, fields = await pages(at + "/fields", 5);
-  if (fields.err) throw new Fail(502, `Lark did not return the columns of the SKU table (${fields.err.code}: ${fields.err.msg ?? ""})`);
-  const names: string[] = fields.items.map((f: any) => String(f.field_name ?? "")), gone = [F_SKU, F_NAME, F_TITLE, F_LB, F_IMG].find((f) => !names.includes(f));
-  if (gone) throw new Fail(502, `the SKU table in Lark has no column "${gone}" any more (renamed?)`);
-  const found = Object.fromEntries(Object.entries(ASKED).map(([k, a]) => [k, names.filter((n) => a.re.test(n))])) as Record<string, string[]>;
-  const shopField = found.shop.length === 1 ? fields.items.find((f: any) => f.field_name === found.shop[0]) : null;
-  const choices: string[] = (shopField?.property?.options ?? []).map((o: any) => String(o?.name ?? "").trim()).filter(Boolean);
-  const userFields = fields.items.filter((f: any) => [f.ui_type, f.type].some((t) => ["User", "CreatedUser", "ModifiedUser", 11, 1003, 1004].includes(t))).map((f: any) => f.field_name);
-  const items: Item[] = [], all: Intake["all"] = [], people = new Map<string, string>(); let pt = "";
+type Person = { name: string; hours: string; id: string | null };
+type Item = { record_id: string; sku: string; title: string; names: string[]; shops: string[]; weight: string; expected: string; received: string; notes: string; images: SkuImage[]; created: number; settled: boolean; old: boolean };
+type Intake = { items: Item[]; all: { sku: string; names: string[] }[]; found: Record<string, string[]>; choices: string[]; people: Person[] };
+const oneLine = (v: unknown) => flat(v).replace(/\s+/g, " ").trim();
+// A whole tab, or an error: half a table must not look like "these products are gone".
+async function wholeTab(base: string, table: string, what: string): Promise<any[]> {
+  const rows: any[] = []; let pt = "";
   for (let i = 0; ; i++) {
-    if (i >= 40) throw new Fail(502, "the SKU table in Lark has more rows than Chuku can read");
-    const res = await lark(`${at}/records?page_size=500&automatic_fields=true${pt ? "&page_token=" + encodeURIComponent(pt) : ""}`);
-    if (res.code !== 0) throw new Fail(502, `Lark did not return the SKU table (${res.code ?? res.http}: ${res.msg ?? ""})`);
-    for (const r of res.data?.items ?? []) {
-      const f = r.fields ?? {}, text = (k?: string) => k ? flat(f[k]).replace(/\s+/g, " ").trim() : "";
-      for (const u of userFields) for (const p of [f[u]].flat()) if (/^ou_/.test(p?.id ?? "") && p?.name) people.set(String(p.name).trim().toLowerCase(), p.id);
-      const v = shopField ? f[shopField.field_name] : null;
-      const shops = [...new Set((Array.isArray(v) ? v.map(flat) : flat(v).split(/[,，;；、]/)).map(shopKeyOf).filter(Boolean))] as string[];
-      const sku = text(F_SKU).slice(0, 80), names = [text(F_TITLE), text(F_NAME)].filter(Boolean); all.push({ sku, names });
-      const ms = (t: unknown) => { const n = Number(t) || 0; return n && n < 1e12 ? n * 1000 : n; }, created = ms(r.created_time), changed = ms(r.last_modified_time);
-      if (!created) throw new Fail(502, "Lark did not say when the products were added");
-      if (!shops.length || !r.record_id) continue;
-      items.push({ record_id: String(r.record_id), sku, title: names[0] ?? "", names, shops, weight: text(F_LB).slice(0, 20),
-        expected: text(found.expected[0]).slice(0, 40), received: text(found.received[0]).slice(0, 40), notes: text(found.notes[0]).slice(0, 600), created,
-        images: (Array.isArray(f[F_IMG]) ? f[F_IMG] : []).filter((a: any) => a?.file_token).map((a: any) => ({ token: String(a.file_token), name: String(a.name ?? ""), tmp: String(a.tmp_url ?? "") })),
-        // A row typed straight into the table is filled in cell by cell: wait until nobody touched it for 2 minutes.
-        settled: Date.now() - changed > 120_000 });
-    }
-    if (!res.data?.has_more) break;
-    pt = res.data.page_token ?? ""; if (!pt) throw new Fail(502, "Lark stopped in the middle of the SKU table");
+    if (i >= 40) throw new Fail(502, `${what} in Lark has more rows than Chuku can read`);
+    const res = await lark(`/open-apis/bitable/v1/apps/${base}/tables/${table}/records?page_size=500&automatic_fields=true${pt ? "&page_token=" + encodeURIComponent(pt) : ""}`);
+    if (res.code !== 0) throw new Fail(502, `Lark did not return ${what} (${res.code ?? res.http}: ${res.msg ?? ""})`);
+    rows.push(...(res.data?.items ?? []));
+    if (!res.data?.has_more) return rows;
+    pt = res.data.page_token ?? ""; if (!pt) throw new Fail(502, `Lark stopped in the middle of ${what}`);
   }
+}
+const columns = async (base: string, table: string, what: string): Promise<any[]> => {
+  const f = await pages(`/open-apis/bitable/v1/apps/${base}/tables/${table}/fields`, 5);
+  if (f.err) throw new Fail(502, `Lark did not return the columns of ${what} (${f.err.code}: ${f.err.msg ?? ""})`);
+  return f.items;
+};
+// The master's own row id, which Lark writes into every row it copies. It stays the same when a product is taken off a
+// shop and put back, so nothing goes out twice.
+const F_SOURCE = "SourceID";
+function masterId(v: unknown): string {
+  let id = ""; try { id = atob(oneLine(v)).match(/:(rec[A-Za-z0-9]{6,40}):/)?.[1] ?? ""; } catch { /* not what Lark writes */ }
+  if (!id) throw new Fail(502, "Lark's copy of the master does not say which product a row is");
+  return id;
+}
+// Everything one shop's sheet says: the products copied into it from the master, and its assistants.
+async function intake(shop: string): Promise<Intake> {
+  const sheet = SHEETS[shop]; if (!sheet) throw new Fail(409, "this shop has no sheet of its own for Chuku to read yet");
+  const copy = "the products copied from the master", helpers = "the Assistants tab";
+  const [fields, rows, cols, staff, before] = await Promise.all([columns(sheet.base, sheet.items, copy), wholeTab(sheet.base, sheet.items, copy),
+    columns(sheet.base, sheet.people, helpers), wholeTab(sheet.base, sheet.people, helpers), wholeTab(SKU_BASE, SKU_TABLE, "the older SKU table")]);
+  const names: string[] = fields.map((f: any) => String(f.field_name ?? "")), gone = [F_SKU, F_NAME, F_TITLE, F_LB, F_IMG, F_SOURCE].find((f) => !names.includes(f));
+  if (gone) throw new Fail(502, `the copy of the master in Lark has no column "${gone}" any more (renamed?)`);
+  const found = Object.fromEntries(Object.entries(ASKED).map(([k, a]) => [k, names.filter((n) => a.re.test(n))])) as Record<string, string[]>;
+  const shopField = found.shop.length === 1 ? fields.find((f: any) => f.field_name === found.shop[0]) : null;
+  const choices: string[] = (shopField?.property?.options ?? []).map((o: any) => String(o?.name ?? "").trim()).filter(Boolean);
+  // Products from before the master are not news, also when they get the shop only now.
+  const all: Intake["all"] = before.map((r) => ({ sku: oneLine(r.fields?.[F_SKU]), names: [oneLine(r.fields?.[F_TITLE]), oneLine(r.fields?.[F_NAME])].filter(Boolean) }));
+  const older = new Set(all.map((r) => skuKey(r.sku)).filter(Boolean)); if (!older.size) throw new Fail(502, `the older SKU table in Lark has no "${F_SKU}" any more (renamed?)`);
+  const items: Item[] = rows.map((r) => {
+    const f = r.fields ?? {}, text = (k?: string) => k ? oneLine(f[k]) : "", v = shopField ? f[shopField.field_name] : null;
+    const shops = [...new Set((Array.isArray(v) ? v.map(flat) : flat(v).split(/[,，;；、]/)).map(shopKeyOf).filter(Boolean))] as string[];
+    const sku = text(F_SKU).slice(0, 80), names = [text(F_TITLE), text(F_NAME)].filter(Boolean); all.push({ sku, names });
+    const ms = (t: unknown) => { const n = Number(t) || 0; return n && n < 1e12 ? n * 1000 : n; }, created = ms(r.created_time), changed = ms(r.last_modified_time);
+    if (!created) throw new Fail(502, "Lark did not say when the products were added");
+    return { record_id: masterId(f[F_SOURCE]), sku, title: names[0] ?? "", names, shops, weight: text(F_LB).slice(0, 20), old: older.has(skuKey(sku)),
+      expected: text(found.expected[0]).slice(0, 40), received: text(found.received[0]).slice(0, 40), notes: text(found.notes[0]).slice(0, 600), created,
+      images: (Array.isArray(f[F_IMG]) ? f[F_IMG] : []).filter((a: any) => a?.file_token).map((a: any) => ({ token: String(a.file_token), name: String(a.name ?? ""), tmp: String(a.tmp_url ?? "") })),
+      settled: Date.now() - changed > 120_000 };                       // not while Lark may still be copying it
+  });
+  const named = (re: RegExp) => cols.map((c: any) => String(c.field_name ?? "")).find((n) => re.test(n)), nameCol = named(/姓名|\bname\b/i), hoursCol = named(/时间|\bhours?\b/i);
+  if (!nameCol) throw new Fail(502, "the Assistants tab in Lark has no Name column any more");
+  const people = staff.map((r) => ({ name: oneLine(r.fields?.[nameCol]).replace(/^@/, "").slice(0, 60), hours: hoursCol ? oneLine(r.fields?.[hoursCol]).slice(0, 100) : "", id: null })).filter((p) => p.name).slice(0, 20);
   return { items: items.sort((a, b) => a.created - b.created), all, found, choices, people };
 }
 
@@ -331,7 +369,6 @@ async function photoKeys(images: SkuImage[]): Promise<{ pics: Pic[]; error: stri
 }
 
 // Everything people typed goes out as plain text, so it cannot tag anyone or hide a link. Only the tags are markup.
-type Person = { name: string; hours: string; id: string | null };
 const say = (content: string) => ({ tag: "div", text: { tag: "plain_text", content } });
 const safe = (v: string) => v.replace(/[^\p{L}\p{N}\p{Extended_Pictographic} ,.:;|•–-]/gu, (c) => `&#${c.codePointAt(0)};`);
 function tagLine(people: Person[], tags: boolean): unknown[] {
@@ -365,7 +402,7 @@ async function postLog(url: string, it: Item, people: Person[], { pics, error }:
   return { bad, photo };
 }
 
-type Chat = { shop: string; name: string; wn_shop: string | null; hook_hint: string | null; auto_on: boolean; on_since: string | null; people: Person[]; next_try_at: string | null };
+type Chat = { shop: string; name: string; wn_shop: string | null; hook_hint: string | null; auto_on: boolean; on_since: string | null; people: Person[]; next_try_at: string | null; held: string[] | null };
 const chatOf = async (shop: unknown): Promise<Chat> => { const c = must(await admin.from("inbound_chats").select("*").eq("shop", shopKeyOf(shop)).maybeSingle(), "could not read the shop"); if (!c) throw new Fail(404, "that shop is not set up. Press Refresh."); return c as Chat; };
 async function hookOf(shop: string): Promise<string> { const url = must(await admin.rpc("inbound_hook_get", { p_shop: shop }), "could not read the vault"); if (!url) throw new Fail(409, "no chat is connected for this shop"); return String(url); }
 const setChat = async (shop: string, patch: Record<string, unknown>) => { must(await admin.from("inbound_chats").update(patch).eq("shop", shop), "could not save the shop"); };
@@ -432,6 +469,7 @@ async function checkListings(chat: Chat, url: string, { items, all }: Intake, po
     const names = new Set(it.names.map(plainName).filter((n) => n.length >= 4));
     // Another color can have the same name: a listing that carries that one's SKU is right as it is.
     const others = new Set(all.filter((r) => skuKey(r.sku) && skuKey(r.sku) !== want && r.names.some((n) => names.has(plainName(n)))).map((r) => skuKey(r.sku)));
+    for (const o of posts) if (o.record_id !== p.record_id && skuKey(o.sku) && skuKey(o.sku) !== want && names.has(plainName(o.title))) others.add(skuKey(o.sku));      // also one that was taken off the shop since
     const same = now_on.filter((l) => names.has(plainName(l.title)) && !/giveaway/i.test(l.title) && !(skus(l).some(Boolean) && skus(l).filter(Boolean).every((s) => others.has(skuKey(s)))));
     // Only a listing that was read after the message, and that an hourly walk saw unchanged for half an hour: nobody is working on it.
     const sure = same.filter((l) => Array.isArray(l.variants) && at(l.variants_at) > sentAt && at(l.seen_at) - at(l.updated_at) >= HOUR / 2);
@@ -453,21 +491,42 @@ async function checkListings(chat: Chat, url: string, { items, all }: Intake, po
   return part.length;
 }
 
+function oneShopColumn({ found }: Intake) { if (found.shop.length !== 1) throw new Fail(409, found.shop.length ? `the copy of the master has ${found.shop.length} columns that look like the shop question: ${found.shop.join(", ")}` : "the copy of the master has no shop question"); }
+// Why a product does not go out by itself; null when it does. A person can still send it. Names that start with
+// "ZZ TEST" are for trying things out.
+function whyNot(chat: Chat, i: Item): string | null {
+  if (!i.shops.includes(chat.shop)) return "not for this shop";
+  if (!skuKey(i.sku) || !i.title) return "no SKU or name yet";
+  if (i.names.some((n) => /^zz[ _-]?test/i.test(n))) return "a test";
+  if (i.old) return "from before the master";
+  if (chat.held?.includes(i.record_id)) return "added before the switch went on";      // also when it was taken off and put back since
+  if (!(i.created > (Date.parse(chat.on_since ?? "") || Infinity))) return "added before the switch went on";
+  return i.settled ? null : "just copied, waits 2 minutes";
+}
+// What the next run would do, without sending anything.
+async function inboundPreview(shop: unknown): Promise<Record<string, unknown>> {
+  const chat = await chatOf(shop), form = await intake(chat.shop); oneShopColumn(form);
+  const had = new Set((await allRows(() => admin.from("inbound_posts").select("record_id").eq("shop", chat.shop).order("id"))).map((p) => p.record_id));
+  return { ok: true, on: chat.auto_on, older: form.all.length - form.items.length, choices: form.choices, people: form.people.map((p) => `${p.name} (${p.hours})`),
+    items: form.items.map((i) => ({ record_id: i.record_id, added: new Date(i.created).toISOString(), photos: i.images.length, held: had.has(i.record_id) ? "already sent" : whyNot(chat, i), message: logLines(i, i.images.length > 0) })) };
+}
+
 async function inboundRun(): Promise<Record<string, unknown>> {
   if (!must(await admin.rpc("inbound_claim"), "could not start")) return { ok: true, skipped: "another run is going" };
   const t0 = Date.now(), out: Record<string, unknown> = {}; let error: string | null = null;
   try {
     const chats = (must<any[]>(await admin.from("inbound_chats").select("*").eq("auto_on", true).order("shop"), "could not read the shops") ?? []).filter((c) => c.hook_hint && !(c.next_try_at && Date.parse(c.next_try_at) > t0)) as Chat[];
     if (!chats.length) return { ok: true, skipped: "no shop is on" };
-    const form = await intake(), { items, found } = form; if (found.shop.length !== 1) throw new Fail(409, found.shop.length ? `the Lark table has ${found.shop.length} columns that look like the shop question: ${found.shop.join(", ")}` : "the Lark form has no shop question");
     for (const chat of chats) {
-      let sent = 0, told = 0, why: string | null = null, pause = false; const refused: string[] = [];
+      let sent = 0, told = 0, why: string | null = null, pause = false, form: Intake; const refused: string[] = [];
+      try { form = await intake(chat.shop); oneShopColumn(form); }
+      catch (e) { const said = String((e as any)?.message ?? e).slice(0, 300); error = error ?? `${chat.name}: ${said}`; out[chat.shop] = { sent, told, error: said }; continue; }      // nothing was touched; tried again on the next run
+      chat.people = form.people;                                       // the shop's own sheet says who is named
       // Asked again before every message: switching off or disconnecting works at once, also in the middle of a run.
       const stillOn = async () => { const c = must<any>(await admin.from("inbound_chats").select("auto_on, hook_hint").eq("shop", chat.shop).maybeSingle(), "could not read the shop"); return !!c && c.auto_on === true && c.hook_hint === chat.hook_hint; };
       try {
         const url = await hookOf(chat.shop), posts = await allRows(() => admin.from("inbound_posts").select("*").eq("shop", chat.shop).order("id")), had = new Set(posts.map((p) => p.record_id));
-        // Only what was added after the switch went on. Older products that get the shop later wait for a person's "Send".
-        const todo = items.filter((i) => i.shops.includes(chat.shop) && !had.has(i.record_id) && skuKey(i.sku) && i.title && i.settled && i.created > (Date.parse(chat.on_since ?? "") || Infinity));
+        const todo = form.items.filter((i) => !had.has(i.record_id) && !whyNot(chat, i));
         for (const it of todo) {
           if (sent >= 10 || refused.length >= 3 || Date.now() - t0 > 70_000) break;
           if (!await stillOn()) throw new Fail(409, "off", false);
@@ -485,7 +544,7 @@ async function inboundRun(): Promise<Record<string, unknown>> {
       if (await stillOn().catch(() => false)) await setChat(chat.shop, { last_error: why?.slice(0, 600) ?? null, next_try_at: pause ? new Date(Date.now() + HOUR / 2).toISOString() : null }).catch(() => {});
       if (sent || told) await note("inbound_sent", { shop: chat.shop, sent, told });
     }
-    return { ok: true, shops: out };
+    return { ok: !error, shops: out, ...(error ? { error } : {}) };
   } catch (e) { error = String((e as any)?.message ?? e).slice(0, 300); return { ok: false, error }; }
   finally { await admin.from("inbound_state").update({ running_until: null, last_run_at: new Date().toISOString(), last_error: error }).eq("id", 1); }
 }
@@ -510,13 +569,19 @@ async function inbound(action: string, body: any, email: string): Promise<Record
       admin.from("inbound_chats").select("*").order("created_at"), admin.from("inbound_posts").select("shop, record_id, sku, title, status, sent_by, sent_at, listing, seen_sku, url").order("sent_at", { ascending: false }).order("id", { ascending: false }).limit(500),
       admin.from("inbound_state").select("last_run_at, last_error").eq("id", 1).maybeSingle(), admin.from("shop_keys").select("shop").is("removed_at", null).order("shop")]);
     const list = must<any[]>(chats, "could not read the shops") ?? [], sent = must<any[]>(posts, "could not read the messages") ?? []; let form: any = null, waiting: any[] = [];
+    const staff = new Map<string, Person[]>(), failed: string[] = [];
     try {
-      const i = await intake(), old = await allRows(() => admin.from("inbound_posts").select("shop, record_id").order("id")), had = new Set(old.map((p) => p.shop + "/" + p.record_id));
-      form = { choices: i.choices, questions: Object.entries(ASKED).map(([k, a]) => ({ key: k, label: a.label, columns: i.found[k] })) };
-      waiting = list.flatMap((c) => i.items.filter((x) => x.shops.includes(c.shop) && !had.has(c.shop + "/" + x.record_id)).map((x) => ({ shop: c.shop, record_id: x.record_id, sku: x.sku, title: x.title })));
-    } catch (e) { form = { error: String((e as any)?.message ?? e).slice(0, 300) }; }
+      const old = await allRows(() => admin.from("inbound_posts").select("shop, record_id").order("id")), had = new Set(old.map((p) => p.shop + "/" + p.record_id));
+      for (const c of list.filter((c) => SHEETS[c.shop])) try {
+        const i = await intake(c.shop); staff.set(c.shop, i.people);
+        form ??= { choices: i.choices, questions: Object.entries(ASKED).map(([k, a]) => ({ key: k, label: a.label, columns: i.found[k] })) };
+        waiting.push(...i.items.filter((x) => x.shops.includes(c.shop) && !had.has(c.shop + "/" + x.record_id)).map((x) => ({ shop: c.shop, record_id: x.record_id, sku: x.sku, title: x.title })));
+      } catch (e) { failed.push(`${c.name}: ${String((e as any)?.message ?? e).slice(0, 300)}`); }      // the other shops are still shown
+    } catch (e) { failed.push(String((e as any)?.message ?? e).slice(0, 300)); }
+    if (failed.length) form = { ...(form ?? { choices: [] }), error: failed.join(". ") };
+    form ??= { choices: [] };
     const keyed = (must<any[]>(keys, "could not read the shop keys") ?? []).map((k) => String(k.shop));
-    return { ok: true, form, waiting, keyed, state: state.data, posts: sent, chats: list.map((c) => ({ ...c, checks: keyed.find((s) => c.wn_shop ? s === c.wn_shop : shopKeyOf(s) === c.shop) ?? null, people: (c.people ?? []).map((p: Person) => ({ name: p.name, hours: p.hours, tag: !!p.id })) })) };
+    return { ok: true, form, waiting, keyed, state: state.data, posts: sent, chats: list.map((c) => ({ ...c, held: undefined, checks: keyed.find((s) => c.wn_shop ? s === c.wn_shop : shopKeyOf(s) === c.shop) ?? null, sheet: !!SHEETS[c.shop], unread: !!SHEETS[c.shop] && !staff.has(c.shop), people: (staff.get(c.shop) ?? (SHEETS[c.shop] ? [] : c.people) ?? []).map((p: Person) => ({ name: p.name, hours: p.hours, tag: !!p.id })) })) };
   }
   if (action === "inbound_connect") {
     const name = String(body.name ?? "").replace(/\s+/g, " ").trim().slice(0, 60), shop = shopKeyOf(name), same = body.same === true;
@@ -531,13 +596,13 @@ async function inbound(action: string, body: any, email: string): Promise<Record
     return { ok: true, shop };
   }
   const chat = await chatOf(body.shop);
+  if (action.startsWith("inbound_person_") && SHEETS[chat.shop]) throw new Fail(409, "the names come from the Assistants tab in the shop's own sheet. Change them there");
   if (action === "inbound_person_add") {
     const name = String(body.name ?? "").replace(/\s+/g, " ").trim().replace(/^@/, "").slice(0, 60), hours = String(body.hours ?? "").replace(/\s+/g, " ").trim().slice(0, 100), contact = String(body.contact ?? "").trim().slice(0, 200);
     if (!name) throw new Fail(422, "give the person's name");
     if (chat.people.length >= 20 && !chat.people.some((p) => p.name === name)) throw new Fail(422, "20 people at most");
     let id: string | null = chat.people.find((p) => p.name === name)?.id ?? null, why = "";
     if (contact) { try { id = await larkId(contact); } catch (e) { why = String((e as any)?.message ?? e); } }
-    else if (!id) id = await intake().then((i) => i.people.get(name.toLowerCase()) ?? null, () => null);
     const person = { name, hours: hours || (chat.people.find((p) => p.name === name)?.hours ?? ""), id }, at = chat.people.findIndex((p) => p.name === name), people = at < 0 ? [...chat.people, person] : chat.people.map((p, i) => i === at ? person : p);
     await setChat(chat.shop, { people }); await note("inbound_person", { shop: chat.shop, name, tag: !!id }, email);
     return { ok: true, tag: !!id, why };
@@ -551,10 +616,10 @@ async function inbound(action: string, body: any, email: string): Promise<Record
   if (action === "inbound_switch") {
     if (body.on !== true) { await setChat(chat.shop, { auto_on: false }); await note("inbound_switch", { shop: chat.shop, on: false }, email); return { ok: true }; }
     if (!chat.hook_hint) throw new Fail(409, "connect a chat first");
-    const { items, found } = await intake(); if (found.shop.length !== 1) throw new Fail(409, found.shop.length ? "the Lark table has more than one column that looks like the shop question: " + found.shop.join(", ") : 'the Lark form has no shop question yet. Add "Which shop?" first');
+    const form = await intake(chat.shop), { items } = form; oneShopColumn(form);
     const had = new Set((await allRows(() => admin.from("inbound_posts").select("record_id").eq("shop", chat.shop).order("id"))).map((p) => p.record_id));
     // What was in Lark before the switch went on is not news: nobody wants fifty messages at once. It waits under "Not sent".
-    await setChat(chat.shop, { auto_on: true, ...(chat.auto_on ? {} : { on_since: new Date().toISOString() }), next_try_at: null, last_error: null }); await note("inbound_switch", { shop: chat.shop, on: true }, email);
+    await setChat(chat.shop, { auto_on: true, ...(chat.auto_on ? {} : { on_since: new Date().toISOString(), held: [...new Set([...(chat.held ?? []), ...items.filter((i) => !had.has(i.record_id)).map((i) => i.record_id)])] }), next_try_at: null, last_error: null }); await note("inbound_switch", { shop: chat.shop, on: true }, email);
     return { ok: true, old: chat.auto_on ? 0 : items.filter((i) => i.shops.includes(chat.shop) && !had.has(i.record_id)).length };
   }
   if (action === "inbound_retry") { await setChat(chat.shop, { next_try_at: null }); return { ok: true }; }
@@ -564,14 +629,14 @@ async function inbound(action: string, body: any, email: string): Promise<Record
     must(await admin.from("inbound_chats").delete().eq("shop", chat.shop), "could not remove the shop"); await note("inbound_forget", { shop: chat.shop }, email); return { ok: true };
   }
   if (action === "inbound_test") {
-    const { items } = await intake().catch(() => ({ items: [] as Item[] })), pics = items.filter((i) => i.images.length).at(-1)?.images ?? [...(await skuMap()).values()].filter((r) => r.images.length).at(-1)?.images ?? [];
-    const it: Item = { record_id: "", sku: "TOY-XX-0000", title: "Example toy", names: [], shops: [], weight: "1.2", expected: "50", received: "48", notes: "", images: pics.slice(0, 1), created: Date.now(), settled: true };
-    const { bad, photo } = await postLog(await hookOf(chat.shop), it, chat.people, await photoKeys(it.images), "只是测试，不用处理 / ONLY A TEST, nothing to do");
+    const { items, people } = SHEETS[chat.shop] ? await intake(chat.shop) : { items: [] as Item[], people: chat.people }, pics = items.filter((i) => i.images.length).at(-1)?.images ?? [...(await skuMap()).values()].filter((r) => r.images.length).at(-1)?.images ?? [];
+    const it: Item = { record_id: "", sku: "TOY-XX-0000", title: "Example toy", names: [], shops: [], weight: "1.2", expected: "50", received: "48", notes: "", images: pics.slice(0, 1), created: Date.now(), settled: true, old: false };
+    const { bad, photo } = await postLog(await hookOf(chat.shop), it, people, await photoKeys(it.images), "只是测试，不用处理 / ONLY A TEST, nothing to do");
     if (bad) throw new Fail(502, bad.why);
     await setChat(chat.shop, { photo_error: photo, last_error: null, next_try_at: null }); return { ok: true, photo };
   }
   if (action === "inbound_send") {
-    const { items } = await intake(), it = items.find((i) => i.record_id === body.record_id && i.shops.includes(chat.shop));
+    const { items, people } = await intake(chat.shop), it = items.find((i) => i.record_id === body.record_id && i.shops.includes(chat.shop)); chat.people = people;
     if (!it || !skuKey(it.sku) || !it.title) throw new Fail(409, "this product is not in Lark for this shop any more, or has no SKU or name");
     const had = must<any>(await admin.from("inbound_posts").select("id, sku, title, status, sent_by, sent_at, listing, seen_sku, url, told").eq("shop", chat.shop).eq("record_id", it.record_id).maybeSingle(), "could not read the messages");
     // The page says which message it showed. Another one means it was sent meanwhile, so this press is not a "send again".
@@ -596,8 +661,11 @@ Deno.serve(async (req) => {
         for (const sku of asked) { const hit = map.get(skuKey(sku)); if (!hit) continue; known.push(sku); if (hit.shelves.length) locations[sku] = hit.shelves; if (hit.images.length) with_photo.push(sku); }
         return json(200, { ok: true, asked: asked.length, known, locations, with_photo });
       }
-      const want = asked.map((sku) => ({ sku, images: (map.get(skuKey(sku))?.images ?? []).slice(0, 4) }));
-      const { urls, err, storage, copied } = await photoUrls(want.flatMap((w) => w.images));
+      const want = asked.map((sku) => { const hit = map.get(skuKey(sku)); return { sku, images: (hit?.images ?? []).slice(0, 4), older: (hit?.older ?? []).slice(0, 4) }; });
+      const { urls, err, storage, copied } = await photoUrls([...want.flatMap((w) => w.images), ...want.flatMap((w) => w.older)]);
+      // A newer photo that has no copy here (Lark refused it, or a browser may not show it) does not hide an older one that has.
+      const copy = (im: SkuImage) => !!urls.get(im.token)?.startsWith(publicUrl(""));
+      for (const w of want) if (!w.images.some(copy) && w.older.some(copy)) w.images = w.older;
       const photos: Record<string, { name: string; url: string }[]> = {};
       for (const w of want) photos[w.sku] = w.images.filter((im) => urls.has(im.token)).map((im) => ({ name: im.name, url: urls.get(im.token)! }));
       // incomplete: some photo could not be linked or copied; the page shows what came and asks again next time
@@ -620,6 +688,7 @@ Deno.serve(async (req) => {
   try {
     const action = String(body.action ?? "probe");
     if (action === "inbound_run") return email ? json(403, { error: "this runs by itself" }) : json(200, await inboundRun());
+    if (action === "inbound_preview") return json(200, await inboundPreview(body.shop));
     if (action.startsWith("inbound_")) return email ? json(200, await inbound(action, body, email)) : json(403, { error: "a person has to do this" });
     if (action === "probe") {
       const t = await larkToken();

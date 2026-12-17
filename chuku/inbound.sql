@@ -20,6 +20,9 @@ create table if not exists inbound_chats (
   created_at   timestamptz not null default now()
 );
 
+-- Products that were there before the switch went on (the master's row ids). They never go out by themselves.
+alter table inbound_chats add column if not exists held text[] not null default '{}';
+
 -- One row per shop and product (row in Lark). The unique key is what stops a second message.
 create table if not exists inbound_posts (
   id         bigint generated always as identity primary key,
