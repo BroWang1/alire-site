@@ -10,6 +10,6 @@ Set up on the Keys page: the chat's bot link (kept in Vault), an example message
 `{ action: "inbound_preview", shop }` says what the next run would send, and sends nothing.
 A product is known by the master's row id (Lark writes it in the copy's `SourceID`), so a product that is taken off and put back is not sent twice.
 
-Another shop: make its sheet, a filtered view in the master, the copy of that view in the sheet (leave out costs and suppliers), and an Assistants tab. If the sheet has advanced permissions, give the Lark app "View only" on both tabs (new tabs start with no access). Then add the sheet to `SHEETS` in `chuku-lark`.
+Another shop: make its sheet, a filtered view in the master, the copy of that view in the sheet (leave out costs and suppliers), and an Assistants tab. If the sheet has advanced permissions, give the Lark app "View only" on both tabs (new tabs start with no access). Then add the sheet to `SHEETS` in `chuku-lark`. When you set up the copy in Lark, pick the view first and the columns after: picking a view ticks every column again, costs too, and puts "fields to be added in the future" back on "contains" (it must be "does not contain").
 Permissions of the Lark app: `im:resource:upload` and the Bot feature (photos in the message), `contact:user.id:readonly` (tags).
 SQL: `inbound.sql`.

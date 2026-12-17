@@ -104,7 +104,10 @@ const SKU_BASE = "S7m7bso5DaFEyDsX4lZlPuwugpd", SKU_TABLE = "tblsi49Ofp4iR1Ra";
 // Each shop's own sheet. items: the tab Lark fills about once an hour with the master's products for that shop (read-only
 // copy, so a product gets a new row id when it comes back). people: its Assistants tab.
 type Sheet = { base: string; items: string; people: string };
-const SHEETS: Record<string, Sheet> = { shopbluefish: { base: SKU_BASE, items: "tblI9lRsYM8S58iJ", people: "tblqkweAC9wV8mHA" } };
+const SHEETS: Record<string, Sheet> = {
+  shopbluefish: { base: SKU_BASE, items: "tblI9lRsYM8S58iJ", people: "tblqkweAC9wV8mHA" },
+  routetcg: { base: "ZjwJbYmXaaqvQVsBPpUlr6qGg1f", items: "tblIRyh8qD26strC", people: "tblIH34lirl8VtrM" },
+};
 const F_SKU = "SKU编码 SKU Code", F_LOC = "库位 Locations", F_IMG = "商品图片 Product Image";
 const skuKey = (v: unknown) => String(v ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");   // TOY-BK0141-A = TOY-BK-0141-A
 type SkuImage = { token: string; name: string; tmp: string };   // tmp: Lark's own "give me a temporary link" address for this file
