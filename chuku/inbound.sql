@@ -11,18 +11,14 @@ create table if not exists inbound_chats (
   auto_on      boolean not null default false,
   on_since     timestamptz,                          -- only products added to Lark after this go out by themselves
   people       jsonb not null default '[]',          -- [{ "name", "hours", "id": "ou_..." or null }], tagged in every message
-  ping_all     boolean not null default false,       -- "@all" in every message: reaches everyone in the chat, needs no ids
   connected_by text,
   connected_at timestamptz,
   next_try_at  timestamptz,                          -- after Lark refused a message: not before this
   last_sent_at timestamptz,
   last_error   text,
   photo_error  text,                                 -- why the last photo went out as a link
-  tag_error    text,                                 -- why the last message went out without its tags
   created_at   timestamptz not null default now()
 );
-
-alter table inbound_chats add column if not exists ping_all boolean not null default false, add column if not exists tag_error text;
 
 -- One row per shop and product (row in Lark). The unique key is what stops a second message.
 create table if not exists inbound_posts (
