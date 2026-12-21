@@ -158,8 +158,8 @@ td.user{font-family:var(--mono);font-size:13px}
       <p class="status" id="photoHint" hidden style="margin-top:6px">Click an underlined product to see its photo. <span id="choiceHint" hidden>A product with no SKU shows what to do about it. </span>Click anywhere else to close it. Hold ⌘ (Mac) or Ctrl while clicking to keep several open.</p>
       <div class="opts" style="margin-top:8px">
         <span style="color:var(--muted)">Order this list and the printed count page by:</span>
-        <label><input type="radio" name="countOrder" id="countByUnits" value="units" checked> most units first</label>
-        <label><input type="radio" name="countOrder" id="countByLoc" value="loc"> shelf location</label>
+        <label><input type="radio" name="countOrder" id="countByUnits" value="units"> most units first</label>
+        <label><input type="radio" name="countOrder" id="countByLoc" value="loc" checked> shelf location</label>
       </div>
       <div class="tablewrap" style="margin-top:8px"><table id="countTable"><thead><tr><th class="num">Units</th><th>Product</th><th class="num" id="countCol3">Boxes</th></tr></thead><tbody></tbody></table></div>
     </details>
@@ -178,7 +178,7 @@ td.user{font-family:var(--mono);font-size:13px}
     <p><b>Shelf locations.</b> When slip rows print a SKU under the order number, the product count shows the bin location for that SKU, read from the 4Seller inventory (the bins that hold stock; the list is re-read from 4Seller every 2 minutes at most). Where there is no shelf to show it says why: “no SKU” (the slip printed none), “no shelf” (4Seller has the SKU but no bin, or only its “Default” location) or “not in 4Seller”. If no product can be looked up, or 4Seller cannot be read, the count shows how many boxes hold each product instead.</p>
     <p><b>No SKU, or the wrong one.</b> Some slips print no SKU, or one that 4Seller does not have. If the product’s name is on the approved match list (Chuku Keys page), the count shows the bin of the matching 4Seller SKU and marks it “no SKU on slip” or “SKU mismatch”. A slip SKU that 4Seller does have is always used as it is, and nothing is matched by guessing.</p>
     <p><b>Bundles.</b> A bundle’s SKU on the bundle list (Chuku Keys page) shows the bin of every item in it, joined with a plus: “C-1-01 + C-1-02” means take from both. Bins with a comma between them hold the same product, so any one of them will do.</p>
-    <p><b>Photos.</b> A product whose SKU has a photo in 4Seller or in the Lark SKU table is underlined in the product count. Click it to see the photo; click anywhere else to close it; hold ⌘ or Ctrl while clicking to keep several open. A product whose slip printed no SKU opens two choices instead, also when the count shows boxes: find its SKU (it is in 4Seller already; needs a sign-in) or make a new SKU (the Lark form). Only shops with a Whatnot key on the Chuku Keys page get these choices, and giveaways never do. The count can be ordered by shelf location in place of most units first, on screen and on the printed count page: shelves in order (B-1-01, B-1-03, B-2-01 ...), then the products with no shelf to show. The 4Seller photo is shown when there is one, otherwise the Lark photo. Photos are loaded as soon as the PDF is read, so a click shows them at once: 4Seller photos from 4Seller's image server, Lark photos from a copy in this site's own storage. Shelf locations come from 4Seller only.</p>
+    <p><b>Photos.</b> A product whose SKU has a photo in 4Seller or in the Lark SKU table is underlined in the product count. Click it to see the photo; click anywhere else to close it; hold ⌘ or Ctrl while clicking to keep several open. A product whose slip printed no SKU opens two choices instead, also when the count shows boxes: find its SKU (it is in 4Seller already; needs a sign-in) or make a new SKU (the Lark form). Only shops with a Whatnot key on the Chuku Keys page get these choices, and giveaways never do. The count is ordered by shelf location by default (you can switch to most units first; the page remembers your choice), on screen and on the printed count page: shelves in order (B-1-01, B-1-03, B-2-01 ...), then the products with no shelf to show. The 4Seller photo is shown when there is one, otherwise the Lark photo. Photos are loaded as soon as the PDF is read, so a click shows them at once: 4Seller photos from 4Seller's image server, Lark photos from a copy in this site's own storage. Shelf locations come from 4Seller only.</p>
     <p><b>An old count page</b> at the front of a PDF you already sorted is left out, and a fresh one is made.</p>
     <p>Every slip’s own item total is compared with the rows read from it. A box where they differ is flagged, never dropped.</p>
   </section>
@@ -1017,7 +1017,7 @@ td.user{font-family:var(--mono);font-size:13px}
   $('pileAz').addEventListener('change', () => state && render());
   $('includePickup').addEventListener('change', () => state && render());
   // the count order is remembered on this computer
-  try { if (localStorage.getItem('labelSorter.countOrder') === 'loc') $('countByLoc').checked = true; } catch (e) {}
+  try { if (localStorage.getItem('labelSorter.countOrder') === 'units') $('countByUnits').checked = true; } catch (e) {}
   for (const id of ['countByUnits', 'countByLoc']) $(id).addEventListener('change', () => {
     try { localStorage.setItem('labelSorter.countOrder', $('countByLoc').checked ? 'loc' : 'units'); } catch (e) {}
     if (state) render();
