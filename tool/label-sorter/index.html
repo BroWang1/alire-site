@@ -119,7 +119,7 @@ td.user{font-family:var(--mono);font-size:13px}
 <div class="stack">
   <header>
     <h1>Whatnot Label Sorter</h1>
-    <p class="lede">Drop the merged packing-slip-and-label PDF. It groups every shipment by what is inside: single-product boxes first, then two-product boxes, and so on, with the product you have the most boxes of leading each group. You get back one PDF with each slip still followed by its own label. Everything runs in your browser.</p>
+    <p class="lede">Drop the merged packing-slip-and-label PDF. It groups every shipment by what is inside: single-product boxes first, then small mixed boxes, then big ones, with a pick page before each stack telling you what to grab. You get back one PDF with each slip still followed by its own label. Everything runs in your browser.</p>
   </header>
 
   <section class="panel stack" aria-label="Input">
@@ -136,6 +136,8 @@ td.user{font-family:var(--mono);font-size:13px}
       <label><input type="checkbox" id="countPage" checked> Put a product count page at the front of the saved PDF</label>
       <span style="flex-basis:100%;height:0"></span>
       <label><input type="checkbox" id="includePickup" checked> Include local pickup slips, at the end</label>
+      <span style="flex-basis:100%;height:0"></span>
+      <label><input type="checkbox" id="pickPages" checked> Insert a pick page each time the product changes</label>
     </div>
     <p class="status" id="status"></p>
     <p class="status" id="stored"></p>
@@ -173,7 +175,8 @@ td.user{font-family:var(--mono);font-size:13px}
     <p><b>A shipment</b> starts at a page whose first line is “Whatnot Packing Slip” and that names a “To:” customer. Any following page that also starts with “Whatnot Packing Slip” is a continuation of the same slip.</p>
     <p><b>The label</b> is the first page after that with no text at all, since labels are images. Slip pages and label stay together, in that order.</p>
     <p><b>The products</b> are read from the slip rows, with the lot number such as “#12” removed. A box with two of the same product counts as one SKU.</p>
-    <p><b>The order</b> is 1-SKU boxes, then 2-SKU, and so on. Inside each, boxes with the same contents sit together, biggest pile first (or A to Z). Within a pile, customers A to Z.</p>
+    <p><b>The order</b> is 1-SKU boxes first: boxes with the same product sit together, biggest pile first (or A to Z), and inside a pile the boxes that get 1 come first, then 2, and so on. Then the small mixed boxes (2 or 3 different products), with boxes that share a product next to each other. Then the big boxes (4 or more different products). Local pickups last.</p>
+    <p><b>Pick pages</b> (on unless you untick “Insert a pick page”; the page remembers your choice) are 4x6 pages put into the saved PDF so you know what to grab before packing the stack after them. Each 1-SKU pile gets one: the product, how many units, its shelf, and how they split per box (for example 36 boxes x 1, then 9 boxes x 2, in the order of the stack). Small mixed boxes get one page for every group of up to 5 boxes that share a product, listing everything to grab for that group in shelf order; boxes that share nothing with another box are grouped together, up to 5. The big boxes get one page that says to pick each from its own slip.</p>
     <p><b>Local pickup</b> slips, marked LOCAL PICKUP in their header, have no label. When included they sit together at the end and count in the product count; untick the option to leave them out of the PDF, the count and the index.</p>
     <p><b>Shelf locations.</b> When slip rows print a SKU under the order number, the product count shows the bin location for that SKU, read from the 4Seller inventory (the bins that hold stock; the list is re-read from 4Seller every 2 minutes at most). Where there is no shelf to show it says why: “no SKU” (the slip printed none), “no shelf” (4Seller has the SKU but no bin, or only its “Default” location) or “not in 4Seller”. If no product can be looked up, or 4Seller cannot be read, the count shows how many boxes hold each product instead.</p>
     <p><b>No SKU, or the wrong one.</b> Some slips print no SKU, or one that 4Seller does not have. If the product’s name is on the approved match list (Chuku Keys page), the count shows the bin of the matching 4Seller SKU and marks it “no SKU on slip” or “SKU mismatch”. A slip SKU that 4Seller does have is always used as it is, and nothing is matched by guessing.</p>
@@ -360,20 +363,43 @@ td.user{font-family:var(--mono);font-size:13px}
   }
 
   // ---------- ordering ----------
+  // Pick tiers: one-SKU boxes, small mixed boxes (2 to BIG-1 products), big boxes (BIG+ products, or none read), pickups.
+  const BIG = 4, GROUP_MAX = 5;
+  const unitsIn = s => s.items.reduce((a, it) => a + (it.qty || 0), 0);
+  const tierOf = s => s.pickup ? 3 : s.products.length === 1 ? 0 : s.products.length >= 2 && s.products.length < BIG ? 1 : 2;
   function orderShipments(shipments, pileMode) {
     const sigOf = s => (s.pickup ? 'LOCAL PICKUP' : s.products.join(' + '));
     const pileSize = {};
     for (const s of shipments) pileSize[sigOf(s)] = (pileSize[sigOf(s)] || 0) + 1;
+    // A small mixed box sits with the other boxes holding its most common product (its anchor), so one trip covers several.
+    const mixCount = {};
+    const real = s => { const r = s.products.filter(p => !/giveaway/i.test(p)); return r.length ? r : s.products; };   // a giveaway is in many boxes: never group by it
+    for (const s of shipments) if (tierOf(s) === 1) for (const p of real(s)) mixCount[p] = (mixCount[p] || 0) + 1;
+    for (const s of shipments) s.anchor = tierOf(s) === 1 ? real(s).slice().sort((x, y) => mixCount[y] - mixCount[x] || x.localeCompare(y))[0] : '';
+    // a box that shares no product with any other mixed box goes with the other lone boxes, up to GROUP_MAX per pick page
+    const anchorSize = () => { const z = {}; for (const s of shipments) if (s.anchor) z[s.anchor] = (z[s.anchor] || 0) + 1; return z; };
+    let size = anchorSize();
+    for (const s of shipments) {                // a box alone in its group joins another group that has one of its products
+      if (!s.anchor || size[s.anchor] !== 1) continue;
+      const join = real(s).filter(p => p !== s.anchor && size[p] >= 1).sort((x, y) => size[y] - size[x] || x.localeCompare(y))[0];
+      if (join) { size[s.anchor]--; s.anchor = join; size[join]++; }
+    }
+    size = anchorSize();
+    for (const s of shipments) s.lone = !!s.anchor && size[s.anchor] === 1;
     const sorted = shipments.slice().sort((a, b) => {
-      if (a.pickup !== b.pickup) return a.pickup ? 1 : -1;          // pickups go last, together
+      const ta = tierOf(a), tb = tierOf(b);
+      if (ta !== tb) return ta - tb;
       if (a.pickup) return a.user.localeCompare(b.user);
+      if (ta === 1 && a.lone !== b.lone) return a.lone ? 1 : -1;
+      if (ta === 1 && !a.lone && a.anchor !== b.anchor) return size[b.anchor] - size[a.anchor] || a.anchor.localeCompare(b.anchor);
       const ka = a.products.length || 99, kb = b.products.length || 99;
-      if (ka !== kb) return ka - kb;
+      if (ta !== 1 && ka !== kb) return ka - kb;
       const sa = sigOf(a), sb = sigOf(b);
       if (sa !== sb) {
         if (pileMode === 'big' && pileSize[sa] !== pileSize[sb]) return pileSize[sb] - pileSize[sa];
         return sa.localeCompare(sb);
       }
+      if (ta === 0) { const ua = unitsIn(a), ub = unitsIn(b); if (ua !== ub) return ua - ub; }   // a pile goes 1 each, then 2 each ...
       return a.user.localeCompare(b.user) || a.slipPages[0] - b.slipPages[0];
     });
     let pos = 1;
@@ -906,12 +932,115 @@ td.user{font-family:var(--mono);font-size:13px}
     if (withCount) await Promise.race([locPromise, replacedP, new Promise(r => setTimeout(r, 31000))]);   // let the shelf lookup finish (it gives up by itself after 30 s)
     if (state !== st) throw new Error('another PDF was dropped while this one was being built. Save again');
     if (withCount) await addCountPages(out);
-    const seq = [];
-    for (const s of st.order) { for (const p of s.slipPages) seq.push(p - 1); if (s.labelPage) seq.push(s.labelPage - 1); }
-    for (const p of st.loose) seq.push(p - 1);
-    const pages = await out.copyPages(src, seq);
-    for (const pg of pages) out.addPage(pg);
+    const pick = $('pickPages').checked;
+    if (pick && !withCount) await Promise.race([locPromise, replacedP, new Promise(r => setTimeout(r, 31000))]);
+    if (state !== st) throw new Error('another PDF was dropped while this one was being built. Save again');
+    const groups = pick ? pickGroups(st.order) : [{ kind: 'none', boxes: st.order }];
+    const pager = pick ? await pickPager(out) : null;
+    for (const g of groups) {
+      if (pager && g.kind !== 'none') pager(g, groups);
+      const seq = [];
+      for (const s of g.boxes) { for (const p of s.slipPages) seq.push(p - 1); if (s.labelPage) seq.push(s.labelPage - 1); }
+      if (!seq.length) continue;
+      for (const pg of await out.copyPages(src, seq)) out.addPage(pg);
+    }
+    if (st.loose.length) for (const pg of await out.copyPages(src, st.loose.map(p => p - 1))) out.addPage(pg);
     return await out.save();
+  }
+  // Where the pick pages go: one before each one-SKU pile, one before every group of up to GROUP_MAX small mixed boxes
+  // that share an anchor product, one before the big boxes, none for pickups.
+  function pickGroups(order) {
+    const groups = []; let cur = null;
+    order.forEach((s, i) => {
+      const t = tierOf(s);
+      const key = t === 0 ? 'one:' + s.products[0] : t === 1 ? (s.lone ? 'mix:lone' : 'mix:' + s.anchor) : t === 2 ? 'big' : 'pickup';
+      if (!cur || cur.key !== key || (t === 1 && cur.boxes.length >= GROUP_MAX)) {
+        cur = { key, kind: ['one', 'mix', 'big', 'none'][t], boxes: [], first: i + 1 }; groups.push(cur);
+      }
+      cur.boxes.push(s);
+    });
+    return groups;
+  }
+  async function pickPager(out) {
+    const { StandardFonts, rgb } = PDFLib;
+    const font = await out.embedFont(StandardFonts.Helvetica), bold = await out.embedFont(StandardFonts.HelveticaBold);
+    const okChars = new Set(font.getCharacterSet());
+    const safe = t => [...String(t)].map(ch => okChars.has(ch.codePointAt(0)) ? ch : ' ').join('').replace(/\s+/g, ' ').trim() || '?';
+    const W = 288, H = 432, M = 18;
+    const wrap = (text, f, size, maxW) => {
+      const words = text.split(' '), lines = []; let cur = '';
+      for (const w of words) { const t = cur ? cur + ' ' + w : w; if (f.widthOfTextAtSize(t, size) <= maxW) cur = t; else { if (cur) lines.push(cur); cur = w; } }
+      if (cur) lines.push(cur); return lines;
+    };
+    const shelfOf = c => { if (loc.status !== 'ok') return { txt: '', why: '' }; const t = locText(c); return t.length ? { txt: t.join(' '), why: '' } : { txt: '', why: whyNoLoc(c) }; };
+    const inShelfOrder = counts => {
+      const keyed = counts.map(c => { const l = loc.status === 'ok' ? locOf(c).slice().sort(cmpShelf) : []; return { c, first: l[0] || '' }; });
+      keyed.sort((a, b) => (!a.first - !b.first) || cmpShelf(a.first, b.first) || b.c.units - a.c.units || a.c.product.localeCompare(b.c.product));
+      return keyed.map(k => k.c);
+    };
+    return (g, all) => {
+      const page = out.addPage([W, H]);
+      const n = g.boxes.length, last = g.first + n - 1;
+      const pickNo = all.filter(x => x.kind !== 'none').indexOf(g) + 1, pickAll = all.filter(x => x.kind !== 'none').length;
+      // black band on top so the page is easy to spot in the stack
+      page.drawRectangle({ x: 0, y: H - 46, width: W, height: 46, color: rgb(0, 0, 0) });
+      const head = g.kind === 'big' ? 'BIG ORDERS FROM HERE' : 'PICK NEXT';
+      page.drawText(head, { x: M, y: H - 31, size: 18, font: bold, color: rgb(1, 1, 1) });
+      const sub = `${n} box${n === 1 ? '' : 'es'}  ·  boxes ${g.first}${n > 1 ? '-' + last : ''}  ·  pick page ${pickNo} of ${pickAll}`;
+      page.drawText(sub, { x: M, y: H - 62, size: 9, font, color: rgb(.3, .3, .3) });
+      let y = H - 90;
+      if (g.kind === 'big') {
+        page.drawText('Pick per slip', { x: M, y: y - 10, size: 26, font: bold });
+        wrap(`Each of the next ${n} boxes has ${BIG} or more different products. Pick each one from its own slip.`, font, 11, W - 2 * M)
+          .forEach((ln, i) => page.drawText(ln, { x: M, y: y - 44 - i * 15, size: 11, font }));
+        return;
+      }
+      const counts = inShelfOrder(productCounts(g.boxes));
+      if (g.kind === 'one') {
+        const c = counts[0], sh = shelfOf(c);
+        wrap(safe(c.product), bold, 18, W - 2 * M).slice(0, 3).forEach(ln => { page.drawText(ln, { x: M, y: y - 4, size: 18, font: bold }); y -= 22; });
+        y -= 40;
+        page.drawText('x ' + c.units, { x: M, y, size: 48, font: bold });
+        const shX = M + bold.widthOfTextAtSize('x ' + c.units, 48) + 22, shW = W - M - shX;
+        page.drawText('SHELF', { x: shX, y: y + 26, size: 8, font: bold, color: rgb(.35, .35, .35) });
+        if (sh.txt) wrap(safe(sh.txt), bold, 18, shW).slice(0, 3).forEach((ln, i) => page.drawText(ln, { x: shX, y: y + 6 - i * 20, size: 18, font: bold }));
+        else page.drawText(sh.why || '-', { x: shX, y: y + 6, size: 14, font, color: rgb(.4, .4, .4) });
+        y -= 40;
+        // per box: the pile is ordered 1 each, then 2 each ..., so the runs below follow the stack from the top
+        const runs = [];
+        for (const b of g.boxes) { const u = unitsIn(b); const r = runs[runs.length - 1]; if (r && r.u === u) r.n++; else runs.push({ u, n: 1 }); }
+        page.drawText('PER BOX', { x: M, y, size: 8, font: bold, color: rgb(.35, .35, .35) });
+        y -= 6; page.drawLine({ start: { x: M, y }, end: { x: W - M, y }, thickness: .7, color: rgb(.5, .5, .5) }); y -= 24;
+        if (runs.length === 1) { page.drawText(`${runs[0].u} in every box`, { x: M, y, size: 20, font: bold }); return; }
+        const rh = Math.min(28, (y - M) / runs.length);
+        const k = Math.min(1, rh / 28);
+        runs.forEach((r, i) => {
+          const where = i === 0 ? `first ${r.n}` : i === runs.length - 1 ? `last ${r.n}` : `next ${r.n}`;
+          const left = `${r.n} box${r.n === 1 ? '' : 'es'}`, right = `x ${r.u}`;
+          page.drawText(left, { x: M, y, size: 18 * k, font: bold });
+          page.drawText(right, { x: M + 110, y, size: 18 * k, font: bold });
+          page.drawText(where, { x: M + 170, y: y + 2, size: 10 * k, font, color: rgb(.4, .4, .4) });
+          y -= rh;
+        });
+        return;
+      }
+      page.drawText('UNITS', { x: M, y, size: 7, font: bold }); page.drawText('PRODUCT', { x: M + 40, y, size: 7, font: bold }); page.drawText('SHELF', { x: W - M - 70, y, size: 7, font: bold });
+      y -= 5; page.drawLine({ start: { x: M, y }, end: { x: W - M, y }, thickness: .7, color: rgb(.5, .5, .5) }); y -= 18;
+      // shrink the rows until every product fits on the one page
+      const rowsAt = (k) => counts.map(c => { const sh = shelfOf(c);
+        const lines = wrap(safe(c.product), font, 10 * k, W - 2 * M - 40 - 76);
+        const shLines = sh.txt ? wrap(safe(sh.txt), bold, 11 * k, 70) : [];
+        return { c, sh, lines, shLines, h: Math.max(lines.length * 12 * k, shLines.length * 13 * k, 18 * k) + 10 * k }; });
+      let k = 1, rows = rowsAt(k);
+      while (k > 0.55 && rows.reduce((a, r) => a + r.h, 0) > y - M) { k -= 0.05; rows = rowsAt(k); }
+      for (const r of rows) {
+        page.drawText(String(r.c.units), { x: M + 2, y: y - 2, size: 16 * k, font: bold });
+        r.lines.forEach((ln, i) => page.drawText(ln, { x: M + 40, y: y - i * 12 * k, size: 10 * k, font }));
+        if (r.shLines.length) r.shLines.forEach((ln, i) => page.drawText(ln, { x: W - M - 70, y: y - i * 13 * k, size: 11 * k, font: bold }));
+        else if (r.sh.why) page.drawText(r.sh.why, { x: W - M - 70, y, size: 9 * k, font, color: rgb(.4, .4, .4) });
+        y -= r.h;
+      }
+    };
   }
   // 4x6 page(s) listing units per product, drawn with the built-in Helvetica
   async function addCountPages(out) {
@@ -1016,6 +1145,9 @@ td.user{font-family:var(--mono);font-size:13px}
   $('pileBig').addEventListener('change', () => state && render());
   $('pileAz').addEventListener('change', () => state && render());
   $('includePickup').addEventListener('change', () => state && render());
+  // the pick pages choice is remembered on this computer (on unless someone turned it off)
+  try { if (localStorage.getItem('labelSorter.pickPages') === 'off') $('pickPages').checked = false; } catch (e) {}
+  $('pickPages').addEventListener('change', () => { try { localStorage.setItem('labelSorter.pickPages', $('pickPages').checked ? 'on' : 'off'); } catch (e) {} });
   // the count order is remembered on this computer
   try { if (localStorage.getItem('labelSorter.countOrder') === 'units') $('countByUnits').checked = true; } catch (e) {}
   for (const id of ['countByUnits', 'countByLoc']) $(id).addEventListener('change', () => {
