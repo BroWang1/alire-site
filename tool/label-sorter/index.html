@@ -639,8 +639,8 @@ td.user{font-family:var(--mono);font-size:13px}
   const CHOICES = {
     find: { title: 'Find its SKU', text: 'For a product that already has a SKU. Pick it from the list. You need to sign in.', label: 'Open the list', 
             href: c => '/tool/chuku/skus/#p=' + encodeURIComponent(nameSent(c.product).replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '')) },
-    make: { title: 'Make a new SKU', text: 'For a new product. Fill in the Lark intake form, here or on a phone by scanning the code.', label: 'Open the form', img: 'qr-no-sku.png',
-            href: () => 'https://tsg0jd8vmu0x.sg.larksuite.com/share/base/form/shrlgf1wQzfp1Bqtl8B2BL3mJ3b' },   // the master intake form
+    make: { title: 'Make a new SKU', text: 'For a new product. Fill in the Lark form, here or on a phone by scanning the code.', label: 'Open the form', img: 'qr-no-sku.png',
+            href: () => 'https://tsg0jd8vmu0x.sg.larksuite.com/share/base/form/shrlgB64UpEfnKTMSaleloUa7mc' },
   };
   // Giveaways never get a SKU.
   const bare = c => !(c.skus || []).length && !matchOf(c) && !/giveaway/i.test(c.product);
