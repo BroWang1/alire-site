@@ -4,7 +4,12 @@
 // Body: { action: "probe" }                    is the hookup alive, and which files can the app see
 //       { action: "tables", base: "<Base link or app token>" }   tables, fields and row counts of one Base
 //       { action: "rows", base, table: "tbl...", fields?: [names], find?: [texts], limit?: n }   rows of one table as plain text
-//       { action: "locations", skus: ["TOY-DL-0048", ...] }   shelf locations of those SKUs, from the SKU table
+//       { action: "locations", skus: ["TOY-DL-0048", ...], products?: ["JIE STAR ...", ...] }   shelf locations of those
+//                                                     SKUs, from the internal master (Lark). With products (names as the
+//                                                     slips print them) it also answers, for the names on the approved match
+//                                                     list (table sku_matches), the SKU and its shelves. A SKU on the bundle
+//                                                     list (table sku_bundles) is answered with the shelves of its items:
+//                                                     bundles: { sku: [{ sku, qty, bins }] }, every item has to be picked.
 //       { action: "photos", skus: ["TOY-DL-0048"] }   product photos of those SKUs. Each photo is copied once from Lark
 //                                                     into this project's own storage (bucket sku-photos) and served from there
 //       { action: "inbound_run" }             every 5 minutes, sync key only: new products to the shops' chats, then the SKU check
@@ -47,9 +52,9 @@ async function larkToken(): Promise<{ host: string; token: string; tried: any[] 
   }
   const e: any = new Error("Lark did not accept the App ID / App Secret"); e.tried = tried; throw e;
 }
-async function lark(path: string): Promise<{ http: number; code: number | null; msg: string | null; data: any }> {
+async function lark(path: string, ms = 30000): Promise<{ http: number; code: number | null; msg: string | null; data: any }> {
   const { host, token } = await larkToken();
-  const r = await fetch(host + path, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(30000) });
+  const r = await fetch(host + path, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(ms) });
   const b: any = await r.json().catch(() => ({}));
   return { http: r.status, code: b.code ?? null, msg: b.msg ?? null, data: b.data ?? null };
 }
@@ -99,7 +104,10 @@ function flat(v: any): string {
 }
 
 // ---- shelf locations and photos by SKU (the two actions open without sign-in) ----
-// The older list: every product from before the internal master. It only gives shelves and photos, and says what is not new.
+// The label sorter's shelves and photos come from the internal master in Lark: every product of every shop, one row
+// per SKU. Nothing else is read for them: no 4Seller, and not the older SKU table, whose shelves are out of date.
+const MASTER_BASE = "S6XdboWsgaeLJxsbGk2lTFIigFb", MASTER_TABLE = "tbloS3SUzGm8pA4W";
+// The older list: every product from before the internal master. Only the Inbound Log still reads it.
 const SKU_BASE = "S7m7bso5DaFEyDsX4lZlPuwugpd", SKU_TABLE = "tblsi49Ofp4iR1Ra";
 // Each shop's own sheet. items: the tab Lark fills about once an hour with the master's products for that shop (read-only
 // copy, so a product gets a new row id when it comes back). people: its Assistants tab.
@@ -111,41 +119,97 @@ const SHEETS: Record<string, Sheet> = {
 const F_SKU = "SKU编码 SKU Code", F_LOC = "库位 Locations", F_IMG = "商品图片 Product Image";
 const skuKey = (v: unknown) => String(v ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");   // TOY-BK0141-A = TOY-BK-0141-A
 type SkuImage = { token: string; name: string; tmp: string };   // tmp: Lark's own "give me a temporary link" address for this file
-type SkuRow = { shelves: string[]; images: SkuImage[]; older: SkuImage[] };   // older: photos of the older list, when a shop's sheet has its own
-let skuCache: { map: Map<string, SkuRow>; until: number } | null = null;
-async function skuMap(): Promise<Map<string, SkuRow>> {
-  if (skuCache && Date.now() < skuCache.until) return skuCache.map;
-  const read = async (base: string, table: string, strict: boolean) => {
-    const map = new Map<string, SkuRow>(); let pt = ""; let n = 0, sawSku = false, sawLoc = false;
-    for (let i = 0; i < 40; i++) {
-      const res = await lark(`/open-apis/bitable/v1/apps/${base}/tables/${table}/records?page_size=500${pt ? "&page_token=" + encodeURIComponent(pt) : ""}`);
-      if (res.code !== 0) throw new Error(`Lark did not return the SKU table (${res.code ?? res.http}: ${res.msg ?? ""})`);
-      for (const r of res.data?.items ?? []) {
-        n++; if (F_SKU in (r.fields ?? {})) sawSku = true; if (F_LOC in (r.fields ?? {})) sawLoc = true;
-        const k = skuKey(flat(r.fields?.[F_SKU])); if (!k) continue;
-        const row = map.get(k) ?? { shelves: [], images: [], older: [] };
-        for (const x of flat(r.fields?.[F_LOC]).split(/[,，;；、\s]+/).map((x) => x.trim()).filter(Boolean)) if (!row.shelves.includes(x)) row.shelves.push(x);
-        const att = r.fields?.[F_IMG];
-        for (const a of Array.isArray(att) ? att : []) if (a?.file_token && !row.images.some((im) => im.token === a.file_token)) row.images.push({ token: String(a.file_token), name: String(a.name ?? ""), tmp: String(a.tmp_url ?? "") });
-        map.set(k, row);
-      }
-      if (!res.data?.has_more) break; pt = res.data.page_token ?? ""; if (!pt) break;
+type SkuRow = { shelves: string[]; images: SkuImage[]; older: SkuImage[] };   // older: not filled any more (it was the older list's photos)
+// The whole master table, or an error: a part of it, or an empty answer, would show products as "not in Lark".
+async function readMaster(): Promise<Map<string, SkuRow>> {
+  const map = new Map<string, SkuRow>(); let pt = ""; let n = 0, sawSku = false, sawLoc = false, sawIds = false, whole = false;
+  for (let i = 0; i < 40; i++) {
+    // 20 seconds at most: the label sorter waits 30, and the last good list has to reach it before that.
+    const res = await lark(`/open-apis/bitable/v1/apps/${MASTER_BASE}/tables/${MASTER_TABLE}/records?page_size=500${pt ? "&page_token=" + encodeURIComponent(pt) : ""}`, 20000);
+    if (res.code !== 0) throw new Error(`Lark did not return the master table (${res.code ?? res.http}: ${res.msg ?? ""})`);
+    for (const r of res.data?.items ?? []) {
+      n++; if (F_SKU in (r.fields ?? {})) sawSku = true; if (F_LOC in (r.fields ?? {})) sawLoc = true;
+      const k = skuKey(flat(r.fields?.[F_SKU])); if (!k) continue;
+      const row = map.get(k) ?? { shelves: [], images: [], older: [] };
+      // A shelf code is never a Lark row id: one of those means Lark gave the link itself, not its text.
+      for (const x of flat(r.fields?.[F_LOC]).split(/[,，;；、\s]+/).map((x) => x.trim()).filter(Boolean)) { if (/^rec[A-Za-z0-9]{6,40}$/.test(x)) sawIds = true; else if (!row.shelves.includes(x)) row.shelves.push(x); }
+      const att = r.fields?.[F_IMG];
+      for (const a of Array.isArray(att) ? att : []) if (a?.file_token && !row.images.some((im) => im.token === a.file_token)) row.images.push({ token: String(a.file_token), name: String(a.name ?? ""), tmp: String(a.tmp_url ?? "") });
+      map.set(k, row);
     }
-    // A column renamed in Lark must not look like "no shelves anywhere": say so, and the sorter keeps its Boxes column.
-    if (strict && n && (!sawSku || !sawLoc)) throw new Error(`the SKU table has no "${!sawSku ? F_SKU : F_LOC}" column (renamed in Lark?)`);
-    return map;
-  };
-  // All at the same time. The label sorter waits 30 s at most, so a shop's sheet that takes over 8 s is left out this time.
-  const t0 = Date.now(), sheets = Object.entries(SHEETS).map(([shop, t]) => ({ shop, got: read(t.base, t.items, false).catch((e) => e as Error) }));
-  const map = await read(SKU_BASE, SKU_TABLE, true); let whole = true;
-  const late = new Promise<Error>((r) => setTimeout(() => r(new Error("too slow")), Math.max(0, 8000 - (Date.now() - t0))));
-  for (const { shop, got } of sheets) {                                // the newer word on a product, where it has one
-    const rows = await Promise.race([got, late]);
-    if (!(rows instanceof Map)) { whole = false; console.error(`the sheet of ${shop} could not be read for the label sorter:`, String(rows?.message ?? rows)); continue; }      // the older list still works
-    for (const [k, row] of rows) { const was = map.get(k); map.set(k, { shelves: row.shelves.length ? row.shelves : was?.shelves ?? [], images: row.images.length ? row.images : was?.images ?? [], older: row.images.length ? [...(was?.images ?? []), ...(was?.older ?? [])] : was?.older ?? [] }); }
+    if (!res.data?.has_more) { whole = true; break; }
+    pt = res.data.page_token ?? ""; if (!pt) break;
   }
-  skuCache = { map, until: Date.now() + (whole ? 5 : 1) * 60 * 1000 };   // Lark is asked for the tables at most once every 5 minutes
+  if (!whole) throw new Error("Lark gave only a part of the master table");
+  if (!n) throw new Error("Lark gave an empty master table");
+  // A column renamed in Lark must not look like "no shelves anywhere": say so, and the sorter keeps its Boxes column.
+  if (!sawSku || !sawLoc) throw new Error(`the master table has no "${!sawSku ? F_SKU : F_LOC}" column (renamed in Lark?)`);
+  if (sawIds) throw new Error(`Lark gave row ids, not shelf codes, for "${F_LOC}" (column type changed?)`);
   return map;
+}
+// Lark is asked for the table at most once every 2 minutes, and by one question at a time. When it cannot be read,
+// Lark is left alone for 20 seconds and the last good list is used (the answer says how old it is). That list is only
+// this worker's own memory: a worker that starts while Lark cannot be read has none, and says so.
+const SKU_FRESH = 2 * 60 * 1000, SKU_KEEP = 30 * 60 * 1000;
+let skuCache: { map: Map<string, SkuRow>; at: number } | null = null;
+let skuFail: { at: number; e: unknown } | null = null, skuReading: Promise<Map<string, SkuRow>> | null = null;
+async function skuList(): Promise<{ map: Map<string, SkuRow>; at: number }> {
+  const kept = () => skuCache && Date.now() - skuCache.at < SKU_KEEP ? skuCache : null;
+  if (skuCache && Date.now() - skuCache.at < SKU_FRESH) return skuCache;
+  if (skuFail && Date.now() - skuFail.at < 20_000) { const old = kept(); if (old) return old; throw skuFail.e; }
+  skuReading ??= readMaster().finally(() => { skuReading = null; });
+  try { const map = await skuReading; skuCache = { map, at: Date.now() }; skuFail = null; return skuCache; }
+  catch (e) {
+    skuFail = { at: Date.now(), e };
+    const old = kept(); if (!old) throw e;
+    console.error("the master could not be read for the label sorter, the last good list is used:", String((e as Error)?.message ?? e));
+    return old;
+  }
+}
+const skuMap = async () => (await skuList()).map;
+
+// ---- the approved match list and the bundle list (both kept on the Keys page), for the public lookup ----
+// A slip that prints no SKU, or one Lark does not have: the product's name on the approved match list gives its SKU.
+// nameKey has to stay the same as in chuku-4seller, which saves the keys.
+const NAME_MAX = 200;
+function nameKey(v: unknown): string {
+  let s = String(v ?? "").slice(0, NAME_MAX).normalize("NFKC").replace(/\s+/g, " ").trim();
+  s = s.replace(/^[XYZ]\s?(?:\d{1,2}\s?[-\u2013\u2014]|[-\u2013\u2014](?!\s?(?:wing|large|small|long|ray|men|shaped?|axis)\b))\s?/i, "");
+  const m = s.match(/^(.{6,}?)\s?\*\s?[KNCZ](?![A-Za-z])/i); if (m) s = m[1];
+  return s.toLowerCase().replace(/(?<!\d)[.:\/-]|[.:\/-](?!\d)|[^\p{L}\p{N}.:\/+-]/gu, "");
+}
+type MatchRow = { sku: string | null; status: string };
+let matchMem: { read: number; map: Map<string, MatchRow> } | null = null;      // remembered for 20 seconds
+async function matchesNow(): Promise<Map<string, MatchRow>> {
+  if (matchMem && Date.now() - matchMem.read < 20_000) return matchMem.map;
+  const map = new Map<string, MatchRow>();
+  for (let from = 0; from < 20_000; from += 1000) {
+    const { data, error } = await admin.from("sku_matches").select("name_key, sku, status").order("name_key").range(from, from + 999);
+    if (error) throw new Error("the match list could not be read: " + error.message);
+    for (const r of data ?? []) map.set(String(r.name_key), { sku: r.sku == null ? null : String(r.sku), status: String(r.status) });
+    if ((data ?? []).length < 1000) break;
+  }
+  matchMem = { read: Date.now(), map };
+  return map;
+}
+type Part = { sku: string; qty: number };
+let bundleMem: { read: number; map: Map<string, Part[]> } | null = null;      // remembered for 20 seconds; the last list, or none, when it cannot be read
+async function bundlesNow(): Promise<Map<string, Part[]>> {
+  if (bundleMem && Date.now() - bundleMem.read < 20_000) return bundleMem.map;
+  const { data, error } = await admin.from("sku_bundles").select("sku_key, parts").limit(1000);
+  if (error) return bundleMem?.map ?? new Map();
+  bundleMem = { read: Date.now(), map: new Map((data ?? []).filter((r) => Array.isArray(r.parts) && r.parts.length).map((r) => [String(r.sku_key), r.parts as Part[]])) };
+  return bundleMem.map;
+}
+type Found = { bins: string[]; parts: { sku: string; qty: number; bins: string[] }[] | null };
+// A SKU's shelves. A shelf the master itself gives for the SKU wins; a bundle gets the shelves of its items. bins is
+// every shelf of every item, and empty when an item has none: part of a bundle must never look like all of it.
+// null = the master does not have the SKU and it is not a bundle.
+function find(sku: string, map: Map<string, SkuRow>, bundles: Map<string, Part[]>): Found | null {
+  const own = map.get(skuKey(sku))?.shelves, bundle = own?.length ? undefined : bundles.get(skuKey(sku));
+  if (!bundle) return own ? { bins: own, parts: null } : null;
+  const parts = bundle.map((p) => ({ sku: String(p?.sku ?? ""), qty: Number(p?.qty) || 1, bins: map.get(skuKey(p?.sku))?.shelves ?? [] }));
+  return { bins: parts.every((p) => p.bins.length) ? [...new Set(parts.flatMap((p) => p.bins))] : [], parts };
 }
 // Links that open the given attachment files without a Lark sign-in. Lark's links are valid for 24 hours; each one is
 // remembered here for 12, so repeat questions cost no Lark calls. Each file is asked through the address Lark gave with
@@ -658,11 +722,28 @@ Deno.serve(async (req) => {
   if (body?.action === "locations" || body?.action === "photos") {
     try {
       const asked: string[] = (Array.isArray(body.skus) ? body.skus : []).map((x: unknown) => String(x).slice(0, 60)).filter(Boolean).slice(0, body.action === "photos" ? 20 : 500);
-      const map = await skuMap();
+      const { map, at } = await skuList();
       if (body.action === "locations") {
+        const list = await bundlesNow();
         const locations: Record<string, string[]> = {}; const known: string[] = []; const with_photo: string[] = [];
-        for (const sku of asked) { const hit = map.get(skuKey(sku)); if (!hit) continue; known.push(sku); if (hit.shelves.length) locations[sku] = hit.shelves; if (hit.images.length) with_photo.push(sku); }
-        return json(200, { ok: true, asked: asked.length, known, locations, with_photo });
+        const bundles: Record<string, NonNullable<Found["parts"]>> = {};
+        const photo = (sku: string) => { if (map.get(skuKey(sku))?.images.length && !with_photo.includes(sku)) with_photo.push(sku); };
+        for (const sku of asked) { const hit = find(sku, map, list); if (!hit) continue; known.push(sku); if (hit.bins.length) locations[sku] = hit.bins; if (hit.parts) bundles[sku] = hit.parts; photo(sku); }
+        // Product names on the approved match list. A problem here never costs the caller the shelves above.
+        const matches: Record<string, { sku: string; bins: string[] }> = {}, absent: string[] = [];
+        const names = (Array.isArray(body.products) ? body.products.slice(0, 500) : []).filter((x: unknown) => typeof x === "string" && x) as string[];
+        if (names.length) {
+          try {
+            const approved = await matchesNow();
+            for (const full of names) {
+              const name = full.slice(0, NAME_MAX), m = approved.get(nameKey(name)); if (!m) continue;
+              if (m.status === "none") { absent.push(name); continue; }
+              const hit = m.status === "approved" && m.sku ? find(m.sku, map, list) : null;
+              if (hit) { matches[name] = { sku: String(m.sku), bins: hit.bins }; if (hit.parts) bundles[String(m.sku)] = hit.parts; photo(String(m.sku)); }      // a SKU the master does not have is not shown
+            }
+          } catch { /* no match list: the slip SKUs still work */ }
+        }
+        return json(200, { ok: true, asked: asked.length, known, locations, with_photo, bundles, matches, absent, as_of: new Date(at).toISOString() });
       }
       const want = asked.map((sku) => { const hit = map.get(skuKey(sku)); return { sku, images: (hit?.images ?? []).slice(0, 4), older: (hit?.older ?? []).slice(0, 4) }; });
       const { urls, err, storage, copied } = await photoUrls([...want.flatMap((w) => w.images), ...want.flatMap((w) => w.older)]);
