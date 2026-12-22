@@ -4,12 +4,10 @@
 // Body: { action: "probe" }                    is the hookup alive, and which files can the app see
 //       { action: "tables", base: "<Base link or app token>" }   tables, fields and row counts of one Base
 //       { action: "rows", base, table: "tbl...", fields?: [names], find?: [texts], limit?: n }   rows of one table as plain text
-//       { action: "locations", skus: ["TOY-DL-0048", ...], products?: ["JIE STAR ...", ...] }   shelf locations of those
-//                                                     SKUs, from the internal master (Lark). With products (names as the
-//                                                     slips print them) it also answers, for the names on the approved match
-//                                                     list (table sku_matches), the SKU and its shelves. A SKU on the bundle
-//                                                     list (table sku_bundles) is answered with the shelves of its items:
-//                                                     bundles: { sku: [{ sku, qty, bins }] }, every item has to be picked.
+//       { action: "locations", skus: ["TOY-DL-0048", ...] }   shelf locations of those SKUs, from the internal master (Lark).
+//                                                     A SKU on the bundle list (table sku_bundles) is answered with the
+//                                                     shelves of its items: bundles: { sku: [{ sku, qty, bins }] }, every
+//                                                     item has to be picked. Nothing is matched by product name.
 //       { action: "photos", skus: ["TOY-DL-0048"] }   product photos of those SKUs. Each photo is copied once from Lark
 //                                                     into this project's own storage (bucket sku-photos) and served from there
 //       { action: "inbound_run" }             every 5 minutes, sync key only: new products to the shops' chats, then the SKU check
@@ -168,30 +166,7 @@ async function skuList(): Promise<{ map: Map<string, SkuRow>; at: number }> {
 }
 const skuMap = async () => (await skuList()).map;
 
-// ---- the approved match list and the bundle list (both kept on the Keys page), for the public lookup ----
-// A slip that prints no SKU, or one Lark does not have: the product's name on the approved match list gives its SKU.
-// nameKey has to stay the same as in chuku-4seller, which saves the keys.
-const NAME_MAX = 200;
-function nameKey(v: unknown): string {
-  let s = String(v ?? "").slice(0, NAME_MAX).normalize("NFKC").replace(/\s+/g, " ").trim();
-  s = s.replace(/^[XYZ]\s?(?:\d{1,2}\s?[-\u2013\u2014]|[-\u2013\u2014](?!\s?(?:wing|large|small|long|ray|men|shaped?|axis)\b))\s?/i, "");
-  const m = s.match(/^(.{6,}?)\s?\*\s?[KNCZ](?![A-Za-z])/i); if (m) s = m[1];
-  return s.toLowerCase().replace(/(?<!\d)[.:\/-]|[.:\/-](?!\d)|[^\p{L}\p{N}.:\/+-]/gu, "");
-}
-type MatchRow = { sku: string | null; status: string };
-let matchMem: { read: number; map: Map<string, MatchRow> } | null = null;      // remembered for 20 seconds
-async function matchesNow(): Promise<Map<string, MatchRow>> {
-  if (matchMem && Date.now() - matchMem.read < 20_000) return matchMem.map;
-  const map = new Map<string, MatchRow>();
-  for (let from = 0; from < 20_000; from += 1000) {
-    const { data, error } = await admin.from("sku_matches").select("name_key, sku, status").order("name_key").range(from, from + 999);
-    if (error) throw new Error("the match list could not be read: " + error.message);
-    for (const r of data ?? []) map.set(String(r.name_key), { sku: r.sku == null ? null : String(r.sku), status: String(r.status) });
-    if ((data ?? []).length < 1000) break;
-  }
-  matchMem = { read: Date.now(), map };
-  return map;
-}
+// ---- the bundle list (kept on the Keys page), for the public lookup ----
 type Part = { sku: string; qty: number };
 let bundleMem: { read: number; map: Map<string, Part[]> } | null = null;      // remembered for 20 seconds; the last list, or none, when it cannot be read
 async function bundlesNow(): Promise<Map<string, Part[]>> {
@@ -729,21 +704,7 @@ Deno.serve(async (req) => {
         const bundles: Record<string, NonNullable<Found["parts"]>> = {};
         const photo = (sku: string) => { if (map.get(skuKey(sku))?.images.length && !with_photo.includes(sku)) with_photo.push(sku); };
         for (const sku of asked) { const hit = find(sku, map, list); if (!hit) continue; known.push(sku); if (hit.bins.length) locations[sku] = hit.bins; if (hit.parts) bundles[sku] = hit.parts; photo(sku); }
-        // Product names on the approved match list. A problem here never costs the caller the shelves above.
-        const matches: Record<string, { sku: string; bins: string[] }> = {}, absent: string[] = [];
-        const names = (Array.isArray(body.products) ? body.products.slice(0, 500) : []).filter((x: unknown) => typeof x === "string" && x) as string[];
-        if (names.length) {
-          try {
-            const approved = await matchesNow();
-            for (const full of names) {
-              const name = full.slice(0, NAME_MAX), m = approved.get(nameKey(name)); if (!m) continue;
-              if (m.status === "none") { absent.push(name); continue; }
-              const hit = m.status === "approved" && m.sku ? find(m.sku, map, list) : null;
-              if (hit) { matches[name] = { sku: String(m.sku), bins: hit.bins }; if (hit.parts) bundles[String(m.sku)] = hit.parts; photo(String(m.sku)); }      // a SKU the master does not have is not shown
-            }
-          } catch { /* no match list: the slip SKUs still work */ }
-        }
-        return json(200, { ok: true, asked: asked.length, known, locations, with_photo, bundles, matches, absent, as_of: new Date(at).toISOString() });
+        return json(200, { ok: true, asked: asked.length, known, locations, with_photo, bundles, as_of: new Date(at).toISOString() });
       }
       const want = asked.map((sku) => { const hit = map.get(skuKey(sku)); return { sku, images: (hit?.images ?? []).slice(0, 4), older: (hit?.older ?? []).slice(0, 4) }; });
       const { urls, err, storage, copied } = await photoUrls([...want.flatMap((w) => w.images), ...want.flatMap((w) => w.older)]);

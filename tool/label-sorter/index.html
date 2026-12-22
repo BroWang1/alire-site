@@ -79,7 +79,6 @@ td.user{font-family:var(--mono);font-size:13px}
 .flag{display:inline-block;font-size:12px;padding:1px 7px;border-radius:999px;background:var(--bad-soft);color:var(--bad);margin-left:6px;font-family:var(--sans)}
 .flag.pickup{background:var(--accent-soft);color:var(--accent)}
 .status{font-size:14px;color:var(--muted);min-height:1.4em}
-.how2{display:block;font-family:var(--sans);font-size:12px;color:var(--warn);white-space:normal}
 .thumbs{display:flex;gap:6px}
 .thumb{width:66px;height:99px;border:1px solid var(--line);border-radius:4px;background:var(--bg);cursor:zoom-in;display:block}
 .thumb.more{width:auto;height:auto;border:0;background:none;color:var(--muted);font-size:12px;align-self:center;cursor:default}
@@ -179,9 +178,9 @@ td.user{font-family:var(--mono);font-size:13px}
     <p><b>Pick pages</b> (on unless you untick “Insert a pick page”; the page remembers your choice) are 4x6 pages put into the saved PDF so you know what to grab before packing the stack after them. Each 1-SKU pile gets one: the product, how many units, its shelf, and how they split per box (for example 36 boxes x 1, then 9 boxes x 2, in the order of the stack). Small mixed boxes get one page for every group of up to 5 boxes that share a product, listing everything to grab for that group in shelf order; boxes that share nothing with another box are grouped together, up to 5. The big boxes get one page that says to pick each from its own slip.</p>
     <p><b>Local pickup</b> slips, marked LOCAL PICKUP in their header, have no label. When included they sit together at the end and count in the product count; untick the option to leave them out of the PDF, the count and the index.</p>
     <p><b>Shelf locations.</b> When slip rows print a SKU under the order number, the product count shows the bin location for that SKU, read from the master inventory sheet in Lark (its Locations column; the list is re-read from Lark every 2 minutes at most). Where there is no shelf to show it says why: “no SKU” (the slip printed none), “no shelf” (Lark has the SKU but no location) or “not in Lark”. If no product can be looked up, or Lark cannot be read, the count shows how many boxes hold each product instead.</p>
-    <p><b>No SKU, or the wrong one.</b> Some slips print no SKU, or one that Lark does not have. If the product’s name is on the approved match list (Chuku Keys page), the count shows the bin of the matching SKU and marks it “no SKU on slip” or “SKU mismatch”. A slip SKU that Lark does have is always used as it is, and nothing is matched by guessing.</p>
+    <p><b>No SKU, or the wrong one.</b> The count finds a shelf only by the SKU the slip prints; nothing is matched by name or by guessing. “no SKU”: put the product’s SKU on its Whatnot listing, and later slips print it. “not in Lark”: the SKU on the Whatnot listing is not a SKU of the master sheet, so correct it on Whatnot. “no shelf”: give the product a location in the master sheet.</p>
     <p><b>Bundles.</b> A bundle’s SKU on the bundle list (Chuku Keys page) shows the bin of every item in it, joined with a plus: “C-1-01 + C-1-02” means take from both. Bins with a comma between them hold the same product, so any one of them will do.</p>
-    <p><b>Photos.</b> A product whose SKU has a photo in the Lark master sheet is underlined in the product count. Click it to see the photo; click anywhere else to close it; hold ⌘ or Ctrl while clicking to keep several open. A product whose slip printed no SKU opens two choices instead, also when the count shows boxes: find its SKU (it has one already; needs a sign-in) or make a new SKU (the Lark form). Only shops with a Whatnot key on the Chuku Keys page get these choices, and giveaways never do. The count is ordered by shelf location by default (you can switch to most units first; the page remembers your choice), on screen and on the printed count page: shelves in order (B-1-01, B-1-03, B-2-01 ...), then the products with no shelf to show. Photos are loaded as soon as the PDF is read, so a click shows them at once, from a copy in this site's own storage. Shelf locations and photos come from Lark only.</p>
+    <p><b>Photos.</b> A product whose SKU has a photo in the Lark master sheet is underlined in the product count. Click it to see the photo; click anywhere else to close it; hold ⌘ or Ctrl while clicking to keep several open. A product whose slip printed no SKU opens a choice instead, also when the count shows boxes: make a new SKU (the Lark form). Only shops with a Whatnot key on the Chuku Keys page get it, and giveaways never do. The count is ordered by shelf location by default (you can switch to most units first; the page remembers your choice), on screen and on the printed count page: shelves in order (B-1-01, B-1-03, B-2-01 ...), then the products with no shelf to show. Photos are loaded as soon as the PDF is read, so a click shows them at once, from a copy in this site's own storage. Shelf locations and photos come from Lark only.</p>
     <p><b>An old count page</b> at the front of a PDF you already sorted is left out, and a fresh one is made.</p>
     <p>Every slip’s own item total is compared with the rows read from it. A box where they differ is flagged, never dropped.</p>
   </section>
@@ -469,11 +468,11 @@ td.user{font-family:var(--mono);font-size:13px}
     const showLoc = loc.status === 'ok';
     $('countCol3').textContent = showLoc ? 'Location' : 'Boxes';
     $('photoHint').hidden = !counts.some(canOpen); $('choiceHint').hidden = !counts.some(c => choicesFor(c).length);
-    $('shopNote').textContent = counts.some(bare) && (state.keyed === 'error' || (loc.status === 'error' && state.keyed instanceof Set && state.keyed.size)) ? 'Could not check the products with no SKU, so they show no choices. Drop the PDF again to retry.' : '';
+    $('shopNote').textContent = counts.some(bare) && state.keyed === 'error' ? 'Could not check the products with no SKU, so they show no choice. Drop the PDF again to retry.' : '';
     for (const c of counts) {
       const tr = document.createElement('tr');
       const locCell = showLoc
-        ? `<td class="num" style="white-space:normal">${locText(c).map(l => `<span style="white-space:nowrap">${esc(l)}</span>`).join(' ') || `<span style="color:var(--muted)">${whyNoLoc(c)}</span>`}${matchOf(c) ? `<span class="how2">${esc(matchTag(c))}${c.skus.length ? ': slip ' + esc(c.skus.join(', ')) + ', Lark ' : ' · '}${esc(matchOf(c).sku)}</span>` : ''}</td>`
+        ? `<td class="num" style="white-space:normal">${locText(c).map(l => `<span style="white-space:nowrap">${esc(l)}</span>`).join(' ') || `<span style="color:var(--muted)">${whyNoLoc(c)}</span>`}</td>`
         : `<td class="num">${c.boxes}</td>`;
       tr.innerHTML = `<td class="num">${c.units}</td><td></td>${locCell}`;
       const cell = tr.children[1];
@@ -514,35 +513,28 @@ td.user{font-family:var(--mono);font-size:13px}
   // If no slip has a SKU, or Lark cannot be read, the count page keeps its Boxes column and says why.
   // The same answer says which SKUs have a photo in Lark.
   const skuKey = v => String(v || '').toUpperCase().replace(/[^A-Z0-9]/g, '');   // TOY-BK0141-A and TOY-BK-0141-A are the same SKU
-  const noLoc = (status, note) => ({ status, map: new Map(), known: new Set(), photo: new Set(), match: new Map(), absent: new Set(), bundle: new Map(), note: note || '' });
+  const noLoc = (status, note) => ({ status, map: new Map(), known: new Set(), photo: new Set(), bundle: new Map(), note: note || '' });
   let loc = noLoc('off');                       // off | loading | ok | error
   let locPromise = Promise.resolve();
   let replaced = () => {}, replacedP = new Promise(() => {});   // replacedP resolves when a newer PDF takes this one's place
   let dropSeq = 0;                              // goes up with every PDF dropped; an answer for an older drop is ignored
-  const nameSent = v => String(v).slice(0, 200);     // a product name as it is sent to, and answered by, the lookup
-  // locations: { sku: [shelf, ...] }, known: skus that exist in Lark, matches: { product name: { sku, bins } } from the
-  // approved match list, absent: product names a person marked as having no SKU, withPhoto: skus with a photo in Lark,
+  // locations: { sku: [shelf, ...] }, known: skus that exist in Lark, withPhoto: skus with a photo in Lark,
   // bundles: { bundle sku: [{ sku, qty, bins }, ...] } the items in each bundle.
   // A bundle with an item that has no shelf is in bundles and known, but has no entry in locations.
-  function setLocations(locations, known, withPhoto, matches, absent, bundles) {
+  function setLocations(locations, known, withPhoto, bundles) {
     const map = new Map();
     for (const [k, list] of Object.entries(locations || {})) { const v = (Array.isArray(list) ? list : [list]).map(x => String(x).trim()).filter(Boolean); if (v.length) map.set(skuKey(k), v); }
     loc = { status: 'ok', map, known: new Set([...(known || []), ...Object.keys(locations || {})].map(skuKey)), photo: new Set((withPhoto || []).map(skuKey)), note: '',
-      match: new Map(Object.entries(matches || {}).filter(([, m]) => m && m.sku).map(([k, m]) => [k, { sku: String(m.sku), bins: (Array.isArray(m.bins) ? m.bins : []).map(x => String(x).trim()).filter(Boolean) }])),
-      absent: new Set(absent || []),
       bundle: new Map(Object.entries(bundles || {}).filter(([, l]) => Array.isArray(l) && l.length).map(([k, l]) => [skuKey(k), l.map(p => ({ sku: String(p.sku), bins: (Array.isArray(p.bins) ? p.bins : []).map(x => String(x).trim()).filter(Boolean) }))])) };
   }
-  // The approved match of a product, used only when Lark has none of the SKUs its slips printed.
-  const matchOf = c => (c.skus || []).some(k => loc.known.has(skuKey(k))) ? null : loc.match.get(nameSent(c.product)) || null;
-  const matchTag = c => !matchOf(c) ? '' : (c.skus || []).length ? 'SKU mismatch' : 'no SKU on slip';
   // Where a product is: a list of choices, each a list of stops. One shelf is a choice with one stop; a bundle is one
   // choice with a stop for every item in it, in shelf order. A stop with no shelf (''): that item has no bin in Lark.
   function placesOf(c) {
-    const m = matchOf(c), out = [];
-    for (const k of m ? [m.sku] : c.skus || []) {
+    const out = [];
+    for (const k of c.skus || []) {
       const items = loc.bundle.get(skuKey(k));
       const stops = items && [...new Set(items.slice().sort((a, b) => !a.bins.length - !b.bins.length || cmpShelf(a.bins[0] || '', b.bins[0] || '')).map(p => p.bins.join(' or ')))];
-      const add = stops && stops.length > 1 ? [stops] : (items ? items[0].bins : m ? m.bins : loc.map.get(skuKey(k)) || []).map(l => [l]);   // all from one place: like any product
+      const add = stops && stops.length > 1 ? [stops] : (items ? items[0].bins : loc.map.get(skuKey(k)) || []).map(l => [l]);   // all from one place: like any product
       for (const a of add) if (!out.some(o => o.join('+') === a.join('+'))) out.push(a);
     }
     return out.filter(a => a.some(Boolean));
@@ -555,8 +547,7 @@ td.user{font-family:var(--mono);font-size:13px}
   // The SKUs to name when a SKU has no shelf: itself, or the items of the bundle that have none.
   const lacking = k => { const items = loc.bundle.get(skuKey(k)); return items ? items.filter(p => !p.bins.length).map(p => p.sku) : [k]; };
   // Why a product has no shelf to show: the slip printed no SKU, Lark does not have that SKU, or has it with no bin.
-  const whyNoLoc = c => matchOf(c) || (c.skus || []).some(k => loc.known.has(skuKey(k))) ? 'no shelf'
-    : (c.skus || []).length || loc.absent.has(nameSent(c.product)) ? 'not in Lark' : 'no SKU';
+  const whyNoLoc = c => (c.skus || []).some(k => loc.known.has(skuKey(k))) ? 'no shelf' : (c.skus || []).length ? 'not in Lark' : 'no SKU';
   // The count list in shelf order, for walking the shelves once: B-1-01, B-1-03, B-2-01 ... then the products with no
   // shelf to show (no shelf, not in Lark, no SKU). A product on several shelves sits at its first one. Without shelf
   // locations (Lark not read) the list keeps its usual order, most units first.
@@ -597,20 +588,13 @@ td.user{font-family:var(--mono);font-size:13px}
   async function loadLocations(seq) {
     const forState = state;
     const skus = [...new Set(state.shipments.flatMap(s => s.items.map(it => it.sku).filter(Boolean)))];
-    // The names for the match list: at most 500 and 60 KB, so that they can never make the question too long to answer.
-    const products = []; let room = 60000;
-    for (const p of new Set(state.shipments.flatMap(s => s.items.map(it => nameSent(it.product)).filter(Boolean)))) { room -= new Blob([JSON.stringify(p)]).size + 1; if (room < 0 || products.length === 500) break; products.push(p); }
-    if (!CHUKU_URL || !CHUKU_KEY || (!skus.length && !products.length)) { loc = noLoc('off'); render(); return; }
+    if (!CHUKU_URL || !CHUKU_KEY || !skus.length) { loc = noLoc('off'); render(); return; }   // no slip printed a SKU: the count keeps its boxes
     loc = noLoc('loading'); showLocNote();
     let next;
     try {
-      const b = await larkCall({ action: 'locations', skus, products });
-      if (!b.as_of) throw new Error('the lookup is being updated, drop the PDF again in a minute');   // an answer of the older lookup: shelves from the old list, no matches
-      next = () => {
-        // The server checks 500 SKUs at most. Past that it is not sure that Lark lacks a slip's SKU, so no matches then.
-        setLocations(b.locations, b.known, b.with_photo, skus.length > 500 ? {} : b.matches, b.absent, b.bundles); loc.asOf = Date.parse(b.as_of) || 0;
-        if (!skus.length && !loc.match.size) { const absent = loc.absent; loc = noLoc('off'); loc.absent = absent; }      // nothing on these slips could be looked up: the count keeps its boxes
-      };
+      const b = await larkCall({ action: 'locations', skus });
+      if (!b.as_of) throw new Error('the lookup is being updated, drop the PDF again in a minute');   // an answer of the older lookup: shelves from the old list
+      next = () => { setLocations(b.locations, b.known, b.with_photo, b.bundles); loc.asOf = Date.parse(b.as_of) || 0; };
     }
     catch (e) { const note = String((e && e.message) || e); next = () => { loc = noLoc('error', note); }; }
     if (state !== forState) return;             // another PDF replaced this one; its own lookup decides
@@ -624,8 +608,8 @@ td.user{font-family:var(--mono);font-size:13px}
   // and closes any other; a click anywhere else closes them all; a click with Cmd, Ctrl or Shift held keeps the others.
   const openPhotos = new Set();                 // product names whose photo row is open
   const photoCache = new Map();                 // SKU -> { at, p: promise of [{ name, url }] }
-  // The SKUs to show photos of: the matched SKU when it has one, otherwise what the slips printed.
-  const larkSkus = c => { const m = matchOf(c); return m && loc.photo.has(skuKey(m.sku)) ? [m.sku] : (c.skus || []).filter(k => loc.photo.has(skuKey(k))); };
+  // The SKUs to show photos of: what the slips printed, where Lark has a photo.
+  const larkSkus = c => (c.skus || []).filter(k => loc.photo.has(skuKey(k)));
   // What to show for a product: one entry per SKU with a photo, { lark: [that SKU] }.
   function photoSources(c) {
     const by = new Map();
@@ -633,21 +617,16 @@ td.user{font-family:var(--mono);font-size:13px}
     return [...by.values()];
   }
   const hasPhoto = c => photoSources(c).length > 0;
-  // What to do about a product whose slip printed no SKU and that is not on the match list. Only for shops with a Whatnot
-  // key on the Chuku Keys page (state.keyed: their names, 'error' when that could not be asked, undefined until answered).
-  // Showing a choice is no permission: the Missing SKUs page has its own sign-in, the Lark form its own setting.
+  // What to do about a product whose slip printed no SKU. Only for shops with a Whatnot key on the Chuku Keys page
+  // (state.keyed: their names, 'error' when that could not be asked, undefined until answered).
+  // Showing a choice is no permission: the Lark form has its own setting.
   const CHOICES = {
-    find: { title: 'Find its SKU', text: 'For a product that already has a SKU. Pick it from the list. You need to sign in.', label: 'Open the list', 
-            href: c => '/tool/chuku/skus/#p=' + encodeURIComponent(nameSent(c.product).replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '')) },
     make: { title: 'Make a new SKU', text: 'For a new product. Fill in the Lark form, here or on a phone by scanning the code.', label: 'Open the form', img: 'qr-no-sku.png',
             href: () => 'https://tsg0jd8vmu0x.sg.larksuite.com/share/base/form/shrlgB64UpEfnKTMSaleloUa7mc' },
   };
   // Giveaways never get a SKU.
-  const bare = c => !(c.skus || []).length && !matchOf(c) && !/giveaway/i.test(c.product);
-  // None until the match list has been read: a product on it already has its SKU, and must not get a second one.
-  // A product a person already marked as having no SKU has nothing to find there.
-  const choicesFor = c => !bare(c) || loc.status === 'loading' || loc.status === 'error' || !(state.keyed instanceof Set) || !c.shops.some(x => state.keyed.has(x)) ? []
-    : loc.absent.has(nameSent(c.product)) ? [CHOICES.make] : [CHOICES.find, CHOICES.make];
+  const bare = c => !(c.skus || []).length && !/giveaway/i.test(c.product);
+  const choicesFor = c => !bare(c) || !(state.keyed instanceof Set) || !c.shops.some(x => state.keyed.has(x)) ? [] : [CHOICES.make];
   async function loadShops(seq) {
     const forState = state, shops = [...new Set(state.shipments.map(s => s.head && s.head.shop && s.head.shop.toLowerCase()).filter(Boolean))].slice(0, 20);
     if (!CHUKU_URL || !CHUKU_KEY || !shops.length) return;
@@ -768,20 +747,15 @@ td.user{font-family:var(--mono);font-size:13px}
     else if (loc.status === 'ok' && state) {
       const skus = new Map(); for (const s of state.order || state.shipments) for (const it of s.items) if (it.sku) skus.set(skuKey(it.sku), it.sku);
       const all = [...skus.keys()], found = all.filter(k => loc.map.has(k));
-      // Products whose bin came from the approved match list, and the slip SKUs that stays true for.
-      const counts = productCounts(state.order || state.shipments), matched = counts.filter(c => matchOf(c));
-      const fixed = new Set(matched.flatMap(c => c.skus.map(skuKey))); for (const c of counts) if (!matchOf(c)) for (const k of c.skus) fixed.delete(skuKey(k));
-      const noShelf = [...new Set([...all.filter(k => loc.known.has(k) && !loc.map.has(k)).flatMap(k => lacking(skus.get(k))), ...matched.filter(c => !matchOf(c).bins.length).flatMap(c => lacking(matchOf(c).sku))])];
-      const wrong = matched.filter(c => c.skus.length).length, none = matched.length - wrong, n = (v, one, many) => `${v} product${v === 1 ? ' ' + one : 's ' + many}`;
-      const unknown = all.filter(k => !loc.known.has(k) && !fixed.has(k)).map(k => skus.get(k));
+      const noShelf = [...new Set(all.filter(k => loc.known.has(k) && !loc.map.has(k)).flatMap(k => lacking(skus.get(k))))];
+      const unknown = all.filter(k => !loc.known.has(k)).map(k => skus.get(k));
       // A list older than 10 minutes means Lark could not be read just now and the last good list is shown.
       const old = loc.asOf && Date.now() - loc.asOf > 10 * 60 * 1000 ? ` Lark could not be read just now; this is the list from ${new Date(loc.asOf).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}.` : '';
       el.textContent = `Shelf locations: ${found.length} of ${all.length} SKUs on these slips have a bin in Lark.` + old +
-        (matched.length ? ` From the match list: ${[none && n(none, 'has', 'have') + ' no SKU on the slip', wrong && n(wrong, 'prints', 'print') + ' a SKU that does not match Lark'].filter(Boolean).join(', ')}.` : '') +
         (noShelf.length ? ` No bin entered yet: ${noShelf.join(', ')}.` : '') + (unknown.length ? ` Not in Lark: ${unknown.join(', ')}.` : '');
     } else el.textContent = '';
   }
-  window.labelSorterSetLocations = (locations, known, withPhoto, matches, absent, bundles) => { setLocations(locations, known, withPhoto, matches, absent, bundles); if (state) render(); };   // for testing
+  window.labelSorterSetLocations = (locations, known, withPhoto, bundles) => { setLocations(locations, known, withPhoto, bundles); if (state) render(); };   // for testing
 
   // ---------- page rendering (thumbnails + viewer) ----------
   const renderQueue = new Map();
@@ -1036,7 +1010,7 @@ td.user{font-family:var(--mono);font-size:13px}
     };
     let colW = 28;
     if (showLoc) {
-      const widest = Math.max(0, ...counts.flatMap(c => packLoc(locText(c), 66)).map(t => bold.widthOfTextAtSize(t, size)), ...counts.map(c => font.widthOfTextAtSize(matchTag(c), 6.5)));
+      const widest = Math.max(0, ...counts.flatMap(c => packLoc(locText(c), 66)).map(t => bold.widthOfTextAtSize(t, size)));
       colW = Math.min(100, Math.max(48, Math.ceil(widest)));   // 48 fits the header and "not in Lark"
     }
     const colX = W - M - colW, prodW = W - M * 2 - 40 - colW - 6;
@@ -1056,13 +1030,11 @@ td.user{font-family:var(--mono);font-size:13px}
       const lines = wrap(safe(c.product), prodW);
       const right = showLoc ? packLoc(locText(c), colW) : [String(c.boxes)];
       const why = showLoc && !right.length ? whyNoLoc(c) : '';   // "no SKU", "no shelf" or "not in Lark", in grey
-      const tag = showLoc ? matchTag(c) : '';    // the bin came from the match list: "no SKU on slip" or "SKU mismatch", under it
-      const rowsN = Math.max(lines.length, Math.max(right.length, 1) + (tag ? 1 : 0));
+      const rowsN = Math.max(lines.length, Math.max(right.length, 1));
       if (y - rowsN * lh < M + 14) newPage();
       page.drawText(String(c.units), { x: M + 2, y, size: 11, font: bold });
       right.forEach((ln, i) => { const f = showLoc ? bold : font, w = f.widthOfTextAtSize(ln, size); page.drawText(ln, { x: colX, y: y - i * lh, size: w > colW ? size * colW / w : size, font: f }); });
       if (why) page.drawText(why, { x: colX, y, size: 8, font, color: rgb(.45, .45, .45) });
-      if (tag) page.drawText(tag, { x: colX, y: y - Math.max(right.length, 1) * lh + 2, size: 6.5, font, color: rgb(.35, .35, .35) });
       lines.forEach((ln, i) => page.drawText(ln, { x: M + 40, y: y - i * lh, size, font }));
       y -= rowsN * lh + 3;
     }
